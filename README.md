@@ -10,7 +10,7 @@
 
 [构建与部署指南](Docs/BUILD_AND_DEPLOY.md) ｜ [Docker 运行配置包必读](Docs/DOCKER_RUNTIME_REFERENCE.md) ｜ [常见假 BUG 速查](#常见假-bug-与运行开关速查) ｜ [120 频道表必读](Docs/CHANNEL_TABLE_DEPLOYMENT.md) ｜ [PVF 与配套客户端](https://github.com/Cec1c/ServerS5A3/releases)
 
-[PurpleMagic 登录器与 GM](https://github.com/Cec1c/PurpleMagic) ｜ [报告问题](https://github.com/Cec1c/ServerS5A3/issues/new/choose) ｜ [参与贡献](CONTRIBUTING.md)
+[PurpleMagic 登录器与 GM](https://github.com/Cec1c/PurpleMagic) ｜ [Windows 桌面运维工具](tools/s5a3-ops/README.md) ｜ [报告问题](https://github.com/Cec1c/ServerS5A3/issues/new/choose) ｜ [参与贡献](CONTRIBUTING.md)
 
 </div>
 
