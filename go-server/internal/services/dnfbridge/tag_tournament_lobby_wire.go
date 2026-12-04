@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 	"reflect"
 	"strconv"
 	"time"
@@ -157,7 +158,7 @@ func (s *Service) prepareCurrentTagTournamentEntry(p *gameSession, body []byte, 
 	}
 	defer func() { nextStage("完成") }()
 	refuse := func(err error) (*currentTagTournamentBattle, error) {
-		s.logGameEvent(p, "帝国竞技场挑战请求未入场，本次未扣费", "阶段", stage, "error", err)
+		s.logGameEvent(p, "帝国竞技场挑战请求未入场，本次未扣费", "阶段", stage, "stage", currentEmpireEntryStage(stage), "rejection", currentEmpireEntryRejection(err), "error", err)
 		return nil, err
 	}
 	if len(body) != 1 || body[0] != 1 && body[0] != 2 || !currentTagTournamentLobbyInteractionReady(p) {
@@ -206,7 +207,7 @@ func (s *Service) prepareCurrentTagTournamentEntry(p *gameSession, body []byte, 
 	defer cancel()
 	current := strconv.Itoa(int(identity.character))
 	repositories, _ := s.repositoryGroup()
-	ch, found, err := repositories.Character.Load(ctx, current)
+	ch, found, err := dnfrepo.LoadCharacterMirrorStats(ctx, repositories.Character, current, "town_id")
 	if err != nil {
 		return refuse(err)
 	}

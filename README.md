@@ -8,14 +8,14 @@
 
 面向 `official-24.9` 客户端的 DNF90 Go 游戏服务端：在 Linux 容器环境中运行游戏服务与 MariaDB 存档，支持 Windows 玩家通过登录器连接。
 
-[构建与部署指南](Docs/BUILD_AND_DEPLOY.md) ｜ [Docker 运行配置包必读](Docs/DOCKER_RUNTIME_REFERENCE.md) ｜ [常见假 BUG 速查](#常见假-bug-与运行开关速查) ｜ [120 频道表必读](Docs/CHANNEL_TABLE_DEPLOYMENT.md) ｜ [PVF 与配套客户端](https://github.com/Cec1c/ServerS5A3/releases)
+[构建与部署指南](Docs/BUILD_AND_DEPLOY.md) ｜ [Docker 运行配置包必读](Docs/DOCKER_RUNTIME_REFERENCE.md) ｜ [常见假 BUG 速查](#常见假-bug-与运行开关速查) ｜ [120 频道表必读](Docs/CHANNEL_TABLE_DEPLOYMENT.md) ｜ [V218 公开双版本导入包（2026-12-04）](https://github.com/Cec1c/ServerS5A3/releases/tag/client-v218-public-dual-release-20261204)
 
-[PurpleMagic 登录器与 GM](https://github.com/Cec1c/PurpleMagic) ｜ [Windows 桌面运维工具](tools/s5a3-ops/README.md) ｜ [报告问题](https://github.com/Cec1c/ServerS5A3/issues/new/choose) ｜ [参与贡献](CONTRIBUTING.md)
+[PurpleMagic 登录器与 GM](https://github.com/Cec1c/PurpleMagic) ｜ [报告问题](https://github.com/Cec1c/ServerS5A3/issues/new/choose) ｜ [参与贡献](CONTRIBUTING.md)
 
 </div>
 
 > [!IMPORTANT]
-> **切勿裸跑 `DNF90Server` 二进制或套用旧一键端配置。** 本仓大量已修复的协议与玩法（包括**青龙/黄龙/魂大会刷怪**、V212–V215 双组 Buff 登记与换装重算、史诗分解结果弹窗、城镇同屏加载、公会系统与深渊/组队兼容项）在裸程序源码中默认处于保守关闭态，**必须通过 `deploy/docker` 配置生成器合并推荐预设包 [`docker-instance.recommended.json`](deploy/templates/docker-instance.recommended.json)；首次 `prepare` 默认使用与私有部署一致的 [120 频道外部 ETC](Docs/CHANNEL_TABLE_DEPLOYMENT.md)，并校验完整摘要**。公开源码与 PR 唯一权威入口为 [GitHub Cec1c/ServerS5A3](https://github.com/Cec1c/ServerS5A3)，GitGud 仅作异步镜像。
+> **切勿裸跑 `DNF90Server` 二进制或套用旧一键端配置。** 本仓大量已修复的协议与玩法（包括**青龙/黄龙/魂大会刷怪**、V212–V215 双组 Buff 登记与换装重算、史诗分解结果弹窗、城镇同屏加载、公会系统与深渊/组队兼容项）在裸程序源码中默认处于保守关闭态，**请用 `deploy/docker` 配置生成器。配套新实例由首次 `prepare` 应用[推荐预设](deploy/templates/docker-instance.recommended.json)，并校验 [120 频道外部 ETC](Docs/CHANNEL_TABLE_DEPLOYMENT.md)**。公开源码与 PR 唯一权威入口为 [GitHub Cec1c/ServerS5A3](https://github.com/Cec1c/ServerS5A3)，GitGud 仅作异步镜像。
 
 ## 常见假 BUG 与运行开关速查
 
@@ -24,16 +24,19 @@
 | 现象（常被误认为代码未修） | 真实原因 | 解决方法（写入 `runtime/docker/instance.json` 后重跑 `up`） |
 | --- | --- | --- |
 | **青龙大会 / 黄龙大会 / 魂大会进图不出怪、直接判通关或翻牌卡住** | 源码默认 `dungeon_tournament` 为 `off`，未走 `[tournament enemies]` 4 轮赛程铺怪路径 | 设 `"dungeon_tournament": "vendor"`（对应 `DNFBRIDGE_DUNGEON_TOURNAMENT=vendor`；**填 `on`/`true`/`1` 均无效，只认 `vendor`**） |
-| **选角或进城后客户端闪退（赛马活动冲突）** | 首次 `prepare` 模板默认开启了尚未修复闪退的 2365 赛马活动 | 设 `"joust_event_enabled": false`；**旧数据库**还必须通过管理接口将活动 **2365** 保存为关闭并重启（库内保存值优先于环境变量） |
+| **选角或进城后客户端闪退（赛马活动冲突）** | 旧实例或旧数据库曾保存开启 2365 赛马活动 | 设 `"joust_event_enabled": false`；**旧数据库**还必须通过管理接口将活动 **2365** 保存为关闭并重启（库内保存值优先于环境变量） |
 | **登录后无频道、选频道转圈或无法进游戏** | 旧实例仍在使用不同频道表或PVF内置目录 | 新实例默认使用统一外部表；旧实例按迁移说明备份并显式选择 `--channel-info go-server/internal/services/dnfbridge/testdata/channel_info.etc`（[120 频道说明](Docs/CHANNEL_TABLE_DEPLOYMENT.md)） |
-| **V212–V215 双组 Buff 登记不保存、切图清空或换装不重算** | 未开启双组 Buff 同步或换装重算开关，或客户端与开关未配对 | 配套 V212–V215 客户端设 `"buff_group_sync": "on"` 与 `"buff_swap_reapply": "on"`（详见 [Buff 部署说明](Docs/BUFF_GROUP_DEPLOYMENT.md)） |
+| **积分没有入账或商城余额不刷新** | 旧实例保留了关闭配置，或实际客户端没有 427 号余额通知接收能力 | 按[积分与 Buff 配对步骤](Docs/BUFF_GROUP_DEPLOYMENT.md#积分商城与-buff-配对)核对服务端开关和实际 EXE |
+| **双组 Buff 登记不保存、切图清空或换装不重算** | 未开启双组 Buff 同步或换装重算开关，或客户端与开关未配对 | 配套[当前累计客户端](Docs/PUBLIC_FEATURE_DEPLOYMENT_20261123.md)设 `"buff_group_sync": "on"` 与 `"buff_swap_reapply": "on"`（详见 [Buff 部署说明](Docs/BUFF_GROUP_DEPLOYMENT.md)） |
 | **史诗分解不弹无色/灵魂结果框（V210+）、城镇非队友加载慢或异常（V211+）** | 漏开与新版客户端配套的服务端显示模式 | 设 `"disjoint_epic_display": "paired-v1"` 与 `"town_display_only": "on"` |
-| **公会排行/红包/守护神/精髓无法使用，或深渊锁槽、组队进图掉线/顺序错乱** | 公会子系统默认全关，且未注入 `runtime_compatibility` 17 项协议修复 | 直接将 [`deploy/templates/docker-instance.recommended.json`](deploy/templates/docker-instance.recommended.json) 合并进 `instance.json` |
-| **NPC 赠礼（好感度 op812）不刷新、黑钻 188 疲劳 / 加百利商店缺失** | 服务端提交过旧，或客户端/PVF 未同步到 2026-11-15 公开批次 | 拉取最新 `master` 重新构建，并在 [GitHub Releases](https://github.com/Cec1c/ServerS5A3/releases) 下载 **V215 客户端组件** 与 **`66482976` 正式服完整 PVF**（见 [公开功能清单](Docs/SELECTED_PUBLICATION_20261115.md)） |
+| **公会排行/红包/守护神/精髓无法使用，或深渊锁槽、组队进图掉线/顺序错乱** | 公会子系统默认全关，且未注入 `runtime_compatibility` 23 项协议与兼容开关 | 配套旧实例可运行 `prepare --apply-recommended` 补齐缺项，再核对显式关闭项 |
+| **NPC 赠礼（好感度 op812）不刷新、黑钻 188 疲劳 / 加百利商店缺失** | 服务端提交过旧，或客户端/PVF 未同步到 2026-11-15 公开批次 | 拉取最新 `master` 重新构建，安装[累计公开配套包](Docs/PUBLIC_FEATURE_DEPLOYMENT_20261123.md)并核验全部六项组件 |
 
 完整的环境变量映射与线上运行进程只读核对脚本见 **[Docker 运行配置与脱敏参考](Docs/DOCKER_RUNTIME_REFERENCE.md)** 及参考文件 [`deploy/templates/docker-server.redacted.env`](deploy/templates/docker-server.redacted.env)。
 
 ## 快速开始：使用 Docker 运行配置包
+
+最新推荐配套为 [V218 公开双版本导入包（2026-12-04）](https://github.com/Cec1c/ServerS5A3/releases/tag/client-v218-public-dual-release-20261204)。先在完整 `official-24.9` 客户端上安装并核验 [V217 覆盖底包](https://github.com/Cec1c/ServerS5A3/releases/tag/client-v217-public-native-cumulative-20261123)，再二选一覆盖无剑影 Pack A 或含剑影 Pack B。两包共用同一份最新 `master` 服务端，将所选同包的 `DNF.exe` 与 `Script.pvf` 交给搭建入口；步骤与摘要见 [V218 双版本客户端导入包与切换说明](Docs/PUBLIC_DUAL_CLIENT_RELEASE_20261204.md)。
 
 ### 方式一：把仓库和配置包交给编程 Agent 自动部署（推荐）
 
@@ -45,9 +48,9 @@
 服务器连接信息和 Windows 客户端目录由我提供。
 
 要求：
-1. 先核对目标机器、源码提交、数据库容量以及客户端 DNF.exe / Script.pvf 的 SHA256 配对关系。
+1. 按 Docs/PUBLIC_DUAL_CLIENT_RELEASE_20261204.md 先安装 V217 底包，再二选一覆盖 V218 Pack A 或 Pack B；两包共用最新 master 服务端。核对目标机器、源码提交、数据库容量及同包 EXE/PVF 摘要。Docker prepare 用 --client-dir 指向服务端可读取的配套 DNF.exe 目录，并保留 V217 所需 DLL。
 2. 使用 deploy/docker/manage.sh 构建镜像并执行首次 prepare，默认使用 go-server/internal/services/dnfbridge/testdata/channel_info.etc（统一120频道外部表）；显式指定的表须匹配同一摘要，不能提取PVF目录代替。
-3. 将 deploy/templates/docker-instance.recommended.json 合并进生成的 runtime/docker/instance.json（保留自动生成的本机地址、密码与令牌），确保启用 dungeon_tournament="vendor"（青龙/黄龙/魂大会刷怪）、buff_group_sync="on"、buff_swap_reapply="on"、disjoint_epic_display="paired-v1"、town_display_only="on"、公会功能及 runtime_compatibility 全部推荐项，并将 joust_event_enabled 设为 false 关闭 2365 赛马活动。
+3. 配套新实例自动应用推荐配置，赛马 2365 默认关闭。旧配套实例可用 prepare --apply-recommended 补缺，检查 2365 的旧数据库保存值。公网搭建另设 --public-host，核对玩家通告地址、端口转发及登录器入口。
 4. 启动容器后，按 Docs/DOCKER_RUNTIME_REFERENCE.md 读取实际 DNF90Server 进程的 /proc/<pid>/environ 与活动生效状态核对无误。
 5. 给我一个能注册、登录、选频道并启动游戏的登录器（或接入 PurpleMagic），留下启停、日志、备份、更新与回退命令。
 ```
@@ -61,28 +64,20 @@
 sh deploy/docker/manage.sh build
 sh deploy/docker/manage.sh prepare \
   --pvf "/srv/dnf-assets/Script.pvf" \
+  --client-dir "/srv/dnf-assets" \
   --channel-info "go-server/internal/services/dnfbridge/testdata/channel_info.etc" \
   --host-ip 192.168.1.50
 
-# 2. 一键合入官方推荐运行配置包（保留 prepare 生成的独立数据库密码、IP 与令牌）
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-inst_path = Path("runtime/docker/instance.json")
-rec_path = Path("deploy/templates/docker-instance.recommended.json")
-inst = json.loads(inst_path.read_text(encoding="utf-8"))
-rec = json.loads(rec_path.read_text(encoding="utf-8"))
-compat = {**inst.get("runtime_compatibility", {}), **rec.get("runtime_compatibility", {})}
-merged = {**inst, **rec, "runtime_compatibility": compat}
-inst_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-PY
-
-# 3. 重新生成 server.env / compose.json 并启动容器
+# 2. 启动配套实例并核对健康状态
 sh deploy/docker/manage.sh up
 sh deploy/docker/manage.sh status
 curl http://127.0.0.1:17002/api/status
 ```
+
+旧配套实例可用 `prepare --apply-recommended` 补齐缺项。公网或 NAT 搭建另传 `--public-host <服务器公网IPv4>`，私网网卡地址仍传给 `--host-ip`。[默认预设与公网通告说明](Docs/DOCKER_RUNTIME_REFERENCE.md#推荐配置与公网通告)
+
+> [!NOTE]
+> `prepare` 生成的频道引导（`7001`）与账号 API（`17002`）默认仅绑定宿主机 `127.0.0.1`（不直接对外暴露）。局域网或公网玩家不能直连这两个端口，请通过 [PurpleMagic 玩家网关](https://github.com/Cec1c/PurpleMagic) 或 SSH 端口转发接入，详见[《玩家怎么连进来》](Docs/BUILD_AND_DEPLOY.md#玩家怎么连进来)。
 
 > [!TIP]
 > 如果在 **4 核 16 GiB** 同机混跑游戏服务与 MariaDB，可在 `runtime/docker/instance.json` 额外加入 `"performance_profile": "shared-4c-16g"`（自动配置游戏容器 `10g` / `GOMEMLIMIT=8GiB`、数据库容器 `3g` / InnoDB 缓冲池 `1g`）；百人负载还可通过管理维护命令初始化公会持久指纹触发器与升级奖励恢复索引，详见 [优化表结构维护](Docs/OPTIMIZATION_SCHEMA_MAINTENANCE.md) 与 [热点路径说明](Docs/PERFORMANCE_HOT_PATHS_20261114.md)。
@@ -92,19 +87,17 @@ curl http://127.0.0.1:17002/api/status
 > [!WARNING]
 > **截至目前，2365「竞技大赛（马战竞猜／赛马）」活动仍可能导致客户端闪退，必须保持关闭。** 首次部署通过上面的推荐预设包已将 `joust_event_enabled` 设为 `false`；若是**升级已有旧数据库**，数据库中保存的活动状态优先级高于环境变量，还必须通过 GM 或游戏管理接口把活动 **2365** 保存为 `enabled=false` 并重启游戏容器，详见[活动开关与赛马关闭方法](Docs/BUILD_AND_DEPLOY.md#当前活动开关与赛马关闭方法)。
 
-当前源码在未覆盖时默认开启史诗之路（350）、累计在线奖励（2347）、普通签到（331）、每周签到（2208）和每日签到（2370）；新学期累计奖励（216）和红尾乔纳森（2395）默认关闭。
+当前源码在未覆盖时默认开启史诗之路（350）、累计在线奖励（2347）、普通签到（331）、每周签到（2208）、每日签到（2370）、战令（2520）与大富翁骰子（145）；史诗之路累计通关奖励（216）在 `official-24.9` 下默认开启（已支持跨 28 天周期持续累计与旧期进度合并迁移），旧数据库保存的关闭值保留；红尾乔纳森（2395）在裸源码中默认关闭，但在应用推荐预设（`DNFBRIDGE_TOWN_NPC_EVENT_CATALOG=on`）的 Docker 新实例中默认开启。完整活动清单见[活动开关表](Docs/BUILD_AND_DEPLOY.md#当前活动开关与赛马关闭方法)。
 
 ## 下载配套 PVF 与客户端 EXE
 
-**`Script.pvf`、客户端 `DNF.exe` 及配套组件均发布在 [GitHub Releases](https://github.com/Cec1c/ServerS5A3/releases)**（镜像见 [GitGud Releases](https://gitgud.io/16ww/servers5a3/-/releases)）。注意进入 Releases 列表页同时查看 **Latest** 与 **Pre-release（预发行）**：
+当前推荐配套为 [V218 公开双版本导入包（2026-12-04）](https://github.com/Cec1c/ServerS5A3/releases/tag/client-v218-public-dual-release-20261204)：**Pack A 无剑影纯净版 / Pack B 含剑影完整版，二选一，共用同一份最新 `master` 服务端与 Docker 镜像**。服务端按实际 PVF 自动识别剑影能力。完整内容、安装步骤与 SHA-256 见 [V218 双版本客户端导入包与切换说明](Docs/PUBLIC_DUAL_CLIENT_RELEASE_20261204.md)。
 
-| 资源类型 | 当前公开版本参考 | 配对与使用说明 |
-| --- | --- | --- |
-| **当前正式服完整 PVF** | `pvf-current-server-20261115-66482976`（Pre-release） | SHA256 `66482976…`，包含最新黑钻、加百利、团本与累计玩法资源；部署时保持文件名为 `Script.pvf`，玩家端、服务端与 GM 必须使用同一份 PVF |
-| **最新正式客户端组件** | `client-v215-blackdiamond-npc-formal-20261115`（Pre-release） | `DNF.exe` SHA256 `28e04d1d…`（含配套双 DLL 与界面 NPK），支持黑钻 188 疲劳、加百利商店、NPC 好感度与双组 Buff，细节见 [2026-11-15 公开说明](Docs/SELECTED_PUBLICATION_20261115.md) |
-| **已验收稳定客户端基线** | `client-v212-accepted-cumulative-20261110`（Latest） | `DNF.exe` SHA256 `69ea3a8b…`，含双组 Buff、擂台与安徒恩累计修复；不含 11 月 15 日新增黑钻/加百利客户端消息门 |
+[V217 累计配套包](https://github.com/Cec1c/ServerS5A3/releases/tag/client-v217-public-native-cumulative-20261123)保留为两包共同的覆盖底包，包含 `DNF.exe`、`Script.pvf`、三个 DLL 与界面 NPK；先按 [V217 搭建说明](Docs/PUBLIC_FEATURE_DEPLOYMENT_20261123.md)核验并安装，再覆盖所选 V218 包。V217 和 V218 都基于已有完整 `official-24.9` 客户端，V218 不替换底包 DLL，A/B 不能混装。
 
-分卷附件请按对应 Release 说明下载齐全后解压，不要用单 EXE 裸替换跳过配套 DLL/NPK 校验（配对准入规则见 `deploy/remote/client_pairing.py`）。
+V218 两包已累计 [11-27 公开批次](Docs/SELECTED_PUBLICATION_20261127.md)的武器幻化及后续 IME V217、N01–N23、罗什 v3、城镇 FPS、账号统计 V2 和成长胶囊确认修复；Pack B 另含完整纯剑影与配套帧率、二觉黑屏、换图崩溃修复。旧独立配方和 [武器外观 NPK Release](https://github.com/Cec1c/ServerS5A3/releases/tag/selected-resources-20261127)保留作历史与重建依据。
+
+旧 V212/V215/V216 及历次资源 Release 保留作历史和配方输入。它们不包含全部后续公开修复，不能仅凭 Releases 的 Latest 标记选作当前完整交付。[GitGud](https://gitgud.io/16ww/servers5a3/-/releases)是异步镜像，权威源码和本批下载以 GitHub 的明确版本及摘要为准。
 
 ## 项目结构、登录器与 GM 边界
 
@@ -157,18 +150,19 @@ sh build.sh linux amd64
 修改代码后的验证默认复用 Go 测试缓存、只跑受影响包并执行完整 Linux 服务端构建（详见 [本地按范围验证说明](Docs/LOCAL_CICD.md)）：
 
 ```sh
-# Linux 原生按范围验证
-sh scripts/ci/test_core.sh --package ./internal/modules/dnf/guild/...
-sh scripts/ci/test_core.sh --package ./internal/services/dnfbridge --run '^Test(Auction|TownPeerDelivery)'
+# 跨平台通过 Docker 只读挂载执行 Linux 按范围验证（Windows 可用 LOCAL_VERIFY.bat）
+python3 scripts/ci/local_verify.py --package ./internal/modules/dnf/guild/... --output runtime/verify-guild
+LOCAL_VERIFY.bat --package ./internal/services/dnfbridge --run "^Test(Auction|TownPeerDelivery)" --output runtime/verify-bridge
 
-# Windows 通过 Docker 只读挂载执行 Linux 按范围验证
-LOCAL_VERIFY.bat --package ./internal/modules/dnf/inventory/... --output runtime/verify-inventory
+# Linux 原生直接运行按范围 Go 测试或全量核心脚本
+(cd go-server && go test -buildvcs=false -mod=readonly ./internal/modules/dnf/guild/...)
+sh scripts/ci/test_core.sh
 
 # Docker 配置生成器与模板回归测试
 python3 -m unittest discover -s deploy/docker -p "test_*.py" -v
 ```
 
-需要无缓存全量回归时再显式传入 `--full --fresh`（或 `GO_TEST_UNCACHED=1`）。提交 PR 前请按 [变更记录规范](Docs/CHANGELOG_WORKFLOW.md) 在 `changelog.d/` 添加独立变更片段。
+需要无缓存全量回归时，Docker 入口传入 `--full --uncached`，Linux 原生脚本使用 `GO_TEST_UNCACHED=1 sh scripts/ci/test_core.sh`。提交 PR 前请按 [变更记录规范](Docs/CHANGELOG_WORKFLOW.md) 在 `changelog.d/` 添加独立变更片段。
 
 ## 文档索引
 
@@ -178,7 +172,7 @@ python3 -m unittest discover -s deploy/docker -p "test_*.py" -v
 | 核对 Docker 环境变量、青龙/黄龙大会与推荐开关包 | [Docker 运行配置与脱敏参考](Docs/DOCKER_RUNTIME_REFERENCE.md) · [`docker-instance.recommended.json`](deploy/templates/docker-instance.recommended.json) |
 | Windows 本机 Docker 测试环境 | [Docker Linux 本地测试环境](Docs/DOCKER_LOCAL.md) |
 | 选择与核验 120 频道外部 ETC | [频道表部署说明](Docs/CHANNEL_TABLE_DEPLOYMENT.md) |
-| V212–V215 双组 Buff 协议配对 | [V212 双组 Buff 部署配置](Docs/BUFF_GROUP_DEPLOYMENT.md) |
+| 积分商城与双组 Buff 配对 | [部署配置与客户端资源](Docs/BUFF_GROUP_DEPLOYMENT.md) |
 | 查看近期公开的黑钻/加百利/好感度与高峰优化 | [2026-11-15 公开说明](Docs/SELECTED_PUBLICATION_20261115.md) · [2026-11-11 玩法增量](Docs/GAMEPLAY_UPDATES_20261111.md) · [热点优化](Docs/PERFORMANCE_HOT_PATHS_20261114.md) |
 | 数据库持久指纹触发器与升级奖励索引维护 | [优化表结构维护](Docs/OPTIMIZATION_SCHEMA_MAINTENANCE.md) |
 | 本地靶向测试、变更记录与 PR 协作流程 | [本地 CI/CD](Docs/LOCAL_CICD.md) · [变更记录规范](Docs/CHANGELOG_WORKFLOW.md) · [GitHub 权威迁移](Docs/GITHUB_AUTHORITY_MIGRATION.md) |

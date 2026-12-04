@@ -79,6 +79,7 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 	}
 	if session.characterGeneration == 0 {
 		session.characterGeneration = 1
+		session.visualCharacter.Store(1)
 	}
 	events := &gameSessionEvents{}
 	events.loop = eventloop.New(
@@ -99,6 +100,10 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 			defer func() {
 				if !ran && task.discard != nil {
 					task.discard()
+				}
+				if task.source != "game-session-shutdown" {
+					session.guild.eventLoopCompletedSeq.Add(1)
+					s.resumePendingGuildMembershipRefresh(session)
 				}
 			}()
 			if session.loginRevoked.Load() && task.source != "game-session-shutdown" {
@@ -157,6 +162,9 @@ func (s *Service) startGameSessionEvents(ctx context.Context, session *gameSessi
 }
 
 func (s *Service) beginGameSessionClose(session *gameSession) {
+	if session != nil {
+		session.partyMonsterExperience.discardAll()
+	}
 	resetPartyRoomMove(session, true)
 	resetCurrentRaidTableReturn(session, true)
 	resetCurrentRaidRefresh(session, true)
@@ -369,6 +377,7 @@ func advanceGameSessionCharacterGeneration(session *gameSession) uint64 {
 	if session.characterGeneration == 0 {
 		session.characterGeneration++
 	}
+	session.visualCharacter.Store(session.characterGeneration)
 	return session.characterGeneration
 }
 

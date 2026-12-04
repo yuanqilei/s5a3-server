@@ -193,9 +193,18 @@ func (s *Service) handleDungeonMonsterDeathRequest(
 	if hasScene && s.dungeonDeathRoomProofActive() {
 		roomProvenHostile = currentDungeonRoomAnnouncedLiveHostile(runtime, scene, request.RuntimeObjectKey)
 	}
+	if hasScene {
+		if handled, err := s.notifyStoryNPCClientMonsterDeath(session, runtime, scene, request); handled {
+			return err
+		}
+	}
 	ownerIsSentinel := request.OwnerObjectKey == ^uint16(0)
 	friendlyAPCDeath := hasScene && s.currentDungeonFriendlyAPCDeath(runtime, scene, request)
 	friendlyOwnerDeath := hasScene && s.currentDungeonFriendlyOwnerDeath(runtime, scene, request)
+	if hasScene && !friendlyAPCDeath && !friendlyOwnerDeath && s.options.currentClientVersion == "official-24.9" && storyNPCSpecialChildDeath(runtime, scene, request) {
+		friendlyAPCDeath = ownerIsSentinel
+		friendlyOwnerDeath = !ownerIsSentinel
+	}
 	logCurrentSentinelDeathShape(s, session, runtime, request)
 	if friendlyAPCDeath || friendlyOwnerDeath {
 		if _, defeated := runtime.Room.DefeatedDeathTarget(request.RuntimeObjectKey); defeated {
@@ -945,9 +954,19 @@ func (s *Service) handleDungeonMonsterDeathRequest(
 	// Queue peers' visual death before their experience transaction and before
 	// the killer's SQL work; otherwise each peer waits behind reward I/O.
 	// Keep progression exactly once even when the killer transport fails.
+	partyDeathStateOnlyPending := false
 	if deathResponseErr == nil && deathNotifyErr == nil {
 		s.broadcastPartyDungeonInstanceDeathNotification(session, runtime,
 			request.RuntimeObjectKey, responseBody, "op39_authoritative_death_before_experience", partyDeathVisualOnly)
+		partyDeathStateOnlyPending = true
+		defer func() {
+			if !partyDeathStateOnlyPending {
+				return
+			}
+			runtime.Room.RecordDeathResponseBody(request.RuntimeObjectKey, responseBody)
+			s.broadcastPartyDungeonInstanceDeathNotification(session, runtime,
+				request.RuntimeObjectKey, responseBody, "op39_authoritative_death_state_fallback", partyDeathStateOnly)
+		}()
 	}
 	timing.mark(3)
 	var monsterExperience currentDungeonMonsterExperienceCommitResult
@@ -1024,6 +1043,7 @@ func (s *Service) handleDungeonMonsterDeathRequest(
 	}
 	// Completion remains after progression. The earlier mailbox entry owns
 	// the visual frame; this one applies scene/quest/final-room state only.
+	partyDeathStateOnlyPending = false
 	s.broadcastPartyDungeonInstanceDeathNotification(session, runtime,
 		request.RuntimeObjectKey, responseBody, "op39_authoritative_progression_committed", partyDeathStateOnly)
 	if stagedStoryForcedCombatEnd != nil {
@@ -1128,7 +1148,7 @@ func (s *Service) handleDungeonMonsterDeathRequest(
 	if rewardMonsterCandidate {
 		// Recover the persisted decision even if this character's live quest
 		// filters changed. Never run the former unjournaled Type-1 path too.
-		if err := s.recoverQuestMaterials(session); err != nil {
+		if err := s.recoverQuestMaterialsIfNeeded(session, 0); err != nil {
 			s.logGameEvent(session, "game-quest-material-delivery-deferred", "error", err)
 		}
 	}
@@ -1423,7 +1443,12 @@ func (s *Service) replayPartyDungeonAuthoritativeDeathWithBodyLocked(
 				}
 			}
 		case errors.Is(markErr, worldmap.ErrHostileNotBound):
-			// 请求方这一侧没有这个 actor（非敌对 actor 不参与阻挡怪扫描）：只重放通知。
+			if runtime.Room != nil {
+				if repaired, cleared := runtime.Room.ReconcileDefeatedHostiles(runtime.Session); repaired > 0 {
+					sessionSceneMarked = true
+					sessionRoomCleared = cleared
+				}
+			}
 		default:
 			s.logGameEvent(session, "game-dungeon-monster-death-replay-scene-deferred",
 				"dungeon_id", runtime.Dungeon.ID,

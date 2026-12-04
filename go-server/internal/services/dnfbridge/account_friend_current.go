@@ -401,7 +401,7 @@ func (s *Service) sendCurrentAccountFriendLists(session *gameSession, source str
 	if !available || repositories.Character == nil {
 		return nil
 	}
-	character, found, err := repositories.Character.Load(ctx, strconv.Itoa(int(identity.character)))
+	character, found, err := repo.LoadCharacterIdentity(ctx, repositories.Character, strconv.Itoa(int(identity.character)))
 	if err != nil || !found || character.AccountID != s.accountIDForSession(session) {
 		s.logGameEvent(session, "game-account-friend-list-deferred", "source", source, "reason", "selected_owner_unverified", "error", err)
 		return nil
@@ -467,6 +467,7 @@ func (s *Service) sendCurrentAccountFriendLists(session *gameSession, source str
 		// A later pending-list failure must not replay already delivered online
 		// rows. Failed info/removal writes leave the last successful view intact.
 		session.currentAccountFriendNames = names
+		session.visualAccountFriends.Store(&townVisualFriends{character: identity.character, names: names})
 		session.currentAccountFriendInfo = currentAccountFriendSentView{
 			character: identity.character, generation: identity.generation,
 			rows: slices.Clone(rows), ready: true,

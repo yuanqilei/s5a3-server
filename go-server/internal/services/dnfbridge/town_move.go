@@ -321,12 +321,15 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		Value3:              request.Direction,
 		Value4:              byte(areaState),
 	}
+	var visibleRoster []onlinePlayerInfo
 	transitionRows := make([]currentSceneTransitionRow, 0, 1)
 	if s.onlinePlayers != nil {
 		// op24 名册只列**本频道**的同城同区玩家：跨频道角色不在本地客户端场景里，
 		// 列进去就等于把别的频道的人塞进本地画面（"10 线见到 121 线"）。
 		presenceChannelID := currentTownPresenceChannelID(session)
 		areaPlayers := s.onlinePlayers.GetAreaScopePlayers(request.TownID, request.AreaID, presenceChannelID, areaInstance, raidBattle)
+		areaPlayers = s.townProjectionRoster(onlinePlayerInfo{Session: session, CharacterID: session.selectedCharacterID, TownID: request.TownID, AreaID: request.AreaID, ChannelID: presenceChannelID, Instance: areaInstance, RaidBattleInstance: raidBattle, PositionX: selfRow.Value1, PositionY: selfRow.Value2}, areaPlayers)
+		visibleRoster = areaPlayers
 		sort.Slice(areaPlayers, func(i, j int) bool {
 			return areaPlayers[i].CharacterID < areaPlayers[j].CharacterID
 		})
@@ -519,6 +522,7 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		// also removes that member from the current client's party manager.
 		_, oldOthers := s.onlinePlayers.LeaveArea(characterID)
 		// Enter new area.
+		playerInfo.visualOrdinary = s.ordinaryVisualTown(*playerInfo)
 		newOthers := s.onlinePlayers.EnterArea(playerInfo)
 		releaseCommitRaid()
 		if len(oldOthers) > 0 {
@@ -526,7 +530,7 @@ func (s *Service) handleTownSetUserAreaWithCommit(session *gameSession, body []b
 		}
 		newAreaOthers = append(newAreaOthers, newOthers...)
 		s.promoteResidentGameSession(session, characterID)
-		s.broadcastTownPlayerEnter(playerInfo, newOthers)
+		s.broadcastTownPlayerEnterRoster(playerInfo, newOthers, visibleRoster)
 		s.replayCurrentExpertJobStores(session, request.TownID, request.AreaID)
 	}
 	// SET_USER_AREA rebuilds the current EXE's scene-owned party manager. Peer
@@ -647,7 +651,7 @@ func (s *Service) townAreaQuestRequirement(ctx context.Context, repositories dnf
 	if repositories.Quest == nil {
 		return false, 0, dnfrepo.ErrRepoMissing
 	}
-	record, found, err := repositories.Quest.Load(ctx, characterID)
+	record, found, err := dnfrepo.LoadQuestStatesByIDs(ctx, repositories.Quest, characterID, needQuests...)
 	if err != nil {
 		return false, 0, err
 	}
@@ -663,7 +667,7 @@ func (s *Service) townAreaQuestRequirement(ctx context.Context, repositories dnf
 		if questID <= 0 {
 			continue
 		}
-		if !townQuestStateCompleted(record, questID) {
+		if !townQuestStateCompleted(dnfrepo.QuestRecord{States: record.States, Progress: record.Progress, PlanningPartial: true}, questID) {
 			return false, questID, nil
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,10 @@ const (
 
 	currentCeraShopPaymentModeCera         byte = 0
 	currentCeraShopPaymentModeAvatarCoupon byte = 1
+	// The operator-approved black diamond gift keeps the PVF's fixed package
+	// contents, but checkout accepts either wallet. The wrapper itself is item
+	// 490709931; its delivered voucher is item 490709930.
+	currentBlackDiamondGiftPackageItemID uint32 = 490709931
 
 	// Current NoPack sub_232A9F0 groups list 7 as pet bodies 0..139,
 	// pet equipment 140..188, and pet consumables 189..238 (inclusive).
@@ -60,6 +65,21 @@ type currentCeraShopPurchaseRequest struct {
 	Items             []currentCeraShopPurchaseRequestItem
 }
 
+// currentCeraShopRestrictedWalletCosts turns item-level PVF purchase markers
+// into checkout reservations. Black diamond's gift package is the deliberate
+// operator exception to its [buy only cera point] marker: token Cera and Cera
+// may jointly fund it. Every other token-only item keeps the PVF restriction.
+func currentCeraShopRestrictedWalletCosts(itemID uint32, definition dungeonDropItemDefinition, price uint32) (ceraOnlyCost, tokenOnlyCost int64) {
+	switch {
+	case definition.CeraOnly:
+		return int64(price), 0
+	case definition.TokenCeraOnly && itemID != currentBlackDiamondGiftPackageItemID:
+		return 0, int64(price)
+	default:
+		return 0, 0
+	}
+}
+
 type currentCeraShopPurchaseRequestItem struct {
 	CommodityID          uint32
 	AttributeValue       byte
@@ -68,8 +88,10 @@ type currentCeraShopPurchaseRequestItem struct {
 }
 
 type currentCeraShopCommitResult struct {
-	CharacterRenamePending   bool
-	Products                 []currentCeraShopProduct
+	CharacterRenamePending bool
+	Products               []currentCeraShopProduct
+	// Rows that crossed a snowman threshold include both static and earned gifts.
+	BonusOverrides           map[int][]currentCeraShopBonusItem
 	Updates                  []currentCeraShopItemUpdate
 	MainInventoryExpansion   uint16
 	PersonalCargoSlotCount   uint16
@@ -130,14 +152,10 @@ type currentCeraShopResolvedPurchase struct {
 }
 
 type currentCeraShopChangedSlot struct {
-	ListType byte
-	Slot     int16
-	Product  currentCeraShopProduct
-	// Bonus marks a slot filled by a one-plus-one IPG gift
-	// (etc/chn_cerashop_multibonus.etc) rather than by the purchased product
-	// itself; Product keeps the parent commodity for provenance while
-	// Product.ItemID is the granted bonus item.
-	Bonus bool
+	ListType    byte
+	Slot        int16
+	Product     currentCeraShopProduct
+	BonusSource string
 }
 
 // currentCeraShopCartSummary renders the client's op64 cart as `commodity:属性`
@@ -191,6 +209,11 @@ func parseCurrentCeraShopPurchaseRequest(body []byte) (currentCeraShopPurchaseRe
 }
 
 func (s *Service) handleCurrentCeraShopPurchase(session *gameSession, body []byte, sequences ...*uint64) error {
+	// Native header byte0 selects mileage currency independently of byte4's
+	// avatar coupon mode. Never fall through to ordinary Cera checkout.
+	if len(body) > 0 && body[0] == 1 {
+		return s.handleCurrentMileagePurchase(session, body, sequences)
+	}
 	request, err := parseCurrentCeraShopPurchaseRequest(body)
 	if err != nil {
 		s.logGameEvent(session, "game-cera-shop-purchase-rejected", "body_len", len(body), "body_hex", currentCeraSelectionBodyHex(body), "reason", err)
@@ -278,10 +301,14 @@ func (s *Service) handleCurrentCeraShopPurchase(session *gameSession, body []byt
 			// 顺延档位按新商品计价；ACK仍对应客户端这次请求的商品，结束原购买状态。
 			commodityID = request.Items[index].CommodityID
 		}
+		bonuses := catalog.bonusByCommodity[product.CommodityID]
+		if earned, ok := result.BonusOverrides[index]; ok {
+			bonuses = earned
+		}
 		if err := s.sendGameUpperRawClass(
 			session,
 			uint16(dnfenum.CmdPacketBuyCerashopItem),
-			buildCurrentCeraShopPurchaseSuccessBodyWithCount(commodityID, product.Count, catalog.bonusByCommodity[product.CommodityID]...),
+			buildCurrentCeraShopPurchaseSuccessBodyWithCount(commodityID, product.Count, bonuses...),
 			dnfproto.DefaultChannelClassification,
 		); err != nil {
 			return err
@@ -390,6 +417,9 @@ func (s *Service) handleCurrentCeraShopPurchase(session *gameSession, body []byt
 		}
 	}
 	if err := s.sendGameUpperRawClass(session, currentCeraShopUpdateMsgID, buildCurrentCeraShopWalletBody(result.CeraAfter, result.WalletAfter.TokenCera, result.WalletAfter.HappyTokenCera), 0); err != nil {
+		return err
+	}
+	if err := s.sendCurrentMileageState(session); err != nil {
 		return err
 	}
 	if request.FestivalRequestID != "" {
@@ -628,6 +658,14 @@ func (s *Service) commitCurrentCeraShopPurchase(
 	if err != nil {
 		return currentCeraShopCommitResult{}, errCurrentCeraShopOwnerUnavailable
 	}
+	var mileageCashLimit uint32
+	if s.options.mileageShopEnabled {
+		mileageCatalog, err := parseCurrentMileageCatalog(catalog.source)
+		if err != nil {
+			return currentCeraShopCommitResult{}, err
+		}
+		mileageCashLimit = mileageCatalog.CashLimit
+	}
 	var ceraOnlyCost, tokenOnlyCost int64
 	for _, purchase := range purchases {
 		definition, e := catalog.items.ResolveItem(purchase.Product.ItemID)
@@ -636,11 +674,13 @@ func (s *Service) commitCurrentCeraShopPurchase(
 			ceraOnlyCost += int64(purchase.Product.CeraPrice)
 			continue
 		}
-		if definition.CeraOnly {
-			ceraOnlyCost += int64(purchase.Product.CeraPrice)
-		} else if definition.TokenCeraOnly {
-			tokenOnlyCost += int64(purchase.Product.CeraPrice)
-		}
+		restrictedCera, restrictedToken := currentCeraShopRestrictedWalletCosts(
+			purchase.Product.ItemID,
+			definition,
+			purchase.Product.CeraPrice,
+		)
+		ceraOnlyCost += restrictedCera
+		tokenOnlyCost += restrictedToken
 	}
 	accountCargoUpgrades := 0
 	for _, purchase := range purchases {
@@ -652,7 +692,7 @@ func (s *Service) commitCurrentCeraShopPurchase(
 		if accountCargoUpgrades != 1 || len(purchases) != 1 {
 			return currentCeraShopCommitResult{}, fmt.Errorf("%w: account cargo upgrade must be purchased alone", errCurrentCeraShopProductUnavailable)
 		}
-		return commitCurrentCeraShopAccountCargoUpgrade(ctx, checkoutOwner, accountID, characterID, purchases[0], int64(totalCost), s.gameplayNow(), ceraOnlyCost, tokenOnlyCost)
+		return commitCurrentCeraShopAccountCargoUpgrade(ctx, checkoutOwner, accountID, characterID, purchases[0], int64(totalCost), s.gameplayNow(), ceraOnlyCost, tokenOnlyCost, int64(mileageCashLimit))
 	}
 	includeSkills := len(purchases) == 1 && purchases[0].SkillTreeExpansion
 	var skillOptions skillcmd.OwnerOptions
@@ -665,11 +705,12 @@ func (s *Service) commitCurrentCeraShopPurchase(
 	var result currentCeraShopCommitResult
 	checkoutNow := s.gameplayNow().UTC()
 	checkoutResult, err := checkoutOwner.Checkout(ctx, dnfcerashop.CheckoutCommand{
-		AccountID:     accountID,
-		CharacterID:   characterID,
-		SettingsScope: dnfrepo.CharacterContainerStateScope(characterID),
-		Cost:          int64(totalCost),
-		PayPolicy:     dnfcerashop.PayPolicyWaterfall, CeraOnlyCost: ceraOnlyCost, TokenOnlyCost: tokenOnlyCost,
+		MileageCashLimit: mileageCashLimit,
+		AccountID:        accountID,
+		CharacterID:      characterID,
+		SettingsScope:    dnfrepo.CharacterContainerStateScope(characterID),
+		Cost:             int64(totalCost),
+		PayPolicy:        dnfcerashop.PayPolicyWaterfall, CeraOnlyCost: ceraOnlyCost, TokenOnlyCost: tokenOnlyCost,
 		UpdatedAt:     checkoutNow,
 		IncludeSkills: includeSkills,
 		Preflight: func(account *dnfrepo.AccountRecord) error {
@@ -714,7 +755,8 @@ func (s *Service) commitCurrentCeraShopPurchase(
 			inventoryChanged := false
 			var nameTagActivation *currentNameTagCardActivation
 			premiumNow := checkoutNow
-			for _, purchase := range purchases {
+			var bonusOverrides map[int][]currentCeraShopBonusItem
+			for row, purchase := range purchases {
 				product := purchase.Product
 				if purchase.DiscountCouponItemID != 0 {
 					entry, err := consumeCurrentCeraDiscountCoupon(inventory, purchase.DiscountCouponItemID, purchase.DiscountCouponSlot, checkoutNow)
@@ -887,10 +929,20 @@ func (s *Service) commitCurrentCeraShopPurchase(
 					change := currentCeraShopChangedSlot{ListType: dnfrepo.MainInventoryListType, Slot: int16(slot), Product: product}
 					changedSlots[currentCeraShopInventorySlotKey(change.ListType, change.Slot)] = change
 				}
-				// One-plus-one IPG gifts: absolute per-purchase counts from the
-				// runtime multibonus document, granted into the same container and
-				// transaction as the purchased product.
-				for _, bonus := range catalog.bonusByCommodity[product.CommodityID] {
+				bonuses := catalog.bonusByCommodity[product.CommodityID]
+				goldCount, err := accrueSnowmanBonus(account, product)
+				if err != nil {
+					return dnfcerashop.CheckoutChanges{}, err
+				}
+				staticCount := len(bonuses)
+				if goldCount > 0 {
+					bonuses = append(slices.Clip(bonuses), currentCeraShopBonusItem{goldSnowmanPackage, goldCount})
+					if bonusOverrides == nil {
+						bonusOverrides = make(map[int][]currentCeraShopBonusItem)
+					}
+					bonusOverrides[row] = bonuses
+				}
+				for index, bonus := range bonuses {
 					bonusDefinition, err := catalog.items.ResolveItem(bonus.ItemID)
 					if err != nil {
 						return dnfcerashop.CheckoutChanges{}, fmt.Errorf("%w: commodity=%d bonus item=%d: %v", errCurrentCeraShopProductUnavailable, product.CommodityID, bonus.ItemID, err)
@@ -905,8 +957,12 @@ func (s *Service) commitCurrentCeraShopPurchase(
 					}
 					inventoryChanged = true
 					bonusProduct := currentCeraShopProduct{CommodityID: product.CommodityID, ItemID: bonus.ItemID, Section: product.Section}
+					source := "one_plus_one_ipg"
+					if index >= staticCount {
+						source = "snowman_multibuy"
+					}
 					for _, slot := range bonusSlots {
-						change := currentCeraShopChangedSlot{ListType: dnfrepo.MainInventoryListType, Slot: int16(slot), Product: bonusProduct, Bonus: true}
+						change := currentCeraShopChangedSlot{ListType: dnfrepo.MainInventoryListType, Slot: int16(slot), Product: bonusProduct, BonusSource: source}
 						changedSlots[currentCeraShopInventorySlotKey(change.ListType, change.Slot)] = change
 					}
 				}
@@ -926,8 +982,8 @@ func (s *Service) commitCurrentCeraShopPurchase(
 				stack.Extra["last_grant_source"] = "cera_shop"
 				stack.Extra["last_cera_shop_commodity"] = strconv.FormatUint(uint64(change.Product.CommodityID), 10)
 				stack.Extra["last_cera_shop_section"] = change.Product.Section
-				if change.Bonus {
-					stack.Extra["last_cera_shop_bonus"] = "one_plus_one_ipg"
+				if change.BonusSource != "" {
+					stack.Extra["last_cera_shop_bonus"] = change.BonusSource
 				}
 				if change.Product.DurationDays > 0 {
 					stack.Extra["cera_shop_duration_days"] = strconv.FormatUint(uint64(change.Product.DurationDays), 10)
@@ -954,6 +1010,7 @@ func (s *Service) commitCurrentCeraShopPurchase(
 			result = currentCeraShopCommitResult{
 				CharacterRenamePending:     len(purchases) == 1 && purchases[0].CharacterRenameRules != nil,
 				Products:                   products,
+				BonusOverrides:             bonusOverrides,
 				Updates:                    updates,
 				MainInventoryExpansion:     containerUpgrades.MainInventoryExpansion,
 				PersonalCargoSlotCount:     containerUpgrades.PersonalCargoSlotCount,
@@ -1005,12 +1062,17 @@ func commitCurrentCeraShopAccountCargoUpgrade(
 	if len(restrictedCosts) >= 2 {
 		cashOnly, tokenOnly = restrictedCosts[0], restrictedCosts[1]
 	}
+	var mileageCashLimit uint32
+	if len(restrictedCosts) >= 3 && restrictedCosts[2] > 0 && restrictedCosts[2] <= 20000 {
+		mileageCashLimit = uint32(restrictedCosts[2])
+	}
 	checkout, err := owner.Checkout(ctx, dnfcerashop.CheckoutCommand{
-		AccountID:     accountID,
-		CharacterID:   characterID,
-		SettingsScope: dnfrepo.CharacterContainerStateScope(characterID),
-		Cost:          cost,
-		PayPolicy:     dnfcerashop.PayPolicyWaterfall, CeraOnlyCost: cashOnly, TokenOnlyCost: tokenOnly,
+		MileageCashLimit: mileageCashLimit,
+		AccountID:        accountID,
+		CharacterID:      characterID,
+		SettingsScope:    dnfrepo.CharacterContainerStateScope(characterID),
+		Cost:             cost,
+		PayPolicy:        dnfcerashop.PayPolicyWaterfall, CeraOnlyCost: cashOnly, TokenOnlyCost: tokenOnly,
 		UpdatedAt: now,
 		Project: func(assets *dnfcerashop.CheckoutAssets) (dnfcerashop.CheckoutChanges, error) {
 			if assets == nil || assets.Account == nil || assets.Character == nil ||

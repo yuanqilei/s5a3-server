@@ -1,11 +1,11 @@
 package dnfbridge
 
 import (
-	"context"
 	"fmt"
-	"longheng.io/server/internal/modules/dnf/worldmap"
 	"strings"
 	"time"
+
+	"longheng.io/server/internal/modules/dnf/worldmap"
 )
 
 // Called with raidMu. The exact run owns cleanup; an old runtime cannot free
@@ -107,25 +107,53 @@ func (s *Service) prepareCurrentFiendWarReturn(p *gameSession, r *runtimeDungeon
 	return currentDungeonTownTransition{TownID: byte(town), AreaID: byte(area), ActorObjectKey: row.ObjectOrResourceKey, PositionX: int16(x), PositionY: int16(y), PositionSource: "超时空PVF区域落点", Body: body}, nil
 }
 
+// Mirror CNTownModule::onEnterModule (0x0370441a -> 0x00b88f90), which wipes
+// [g_FiendWarMgr+0x34] boss symbols on every dungeon->town transition.
+func clearClientWipedFiendWarBossSymbols(p *gameSession) {
+	if p == nil {
+		return
+	}
+	p.raidProjection.mu.Lock()
+	defer p.raidProjection.mu.Unlock()
+	if p.fiendWarProjection.Battle == nil || p.fiendWarProjection.Battle.Symbols == nil {
+		return
+	}
+	for _, key := range []uint32{92, 93, 94, 95, 96, 102, 103, 110, 111} {
+		delete(p.fiendWarProjection.Battle.Symbols, key)
+	}
+	if cfg := p.fiendWarProjection.Battle.Config; cfg != nil {
+		for _, name := range []string{
+			"top boss state", "bot boss state", "boss pattern state",
+			"top boss hp", "bot boss hp", "top boss view hp", "bot boss view hp",
+		} {
+			if key, ok := cfg.Symbols[name]; ok {
+				delete(p.fiendWarProjection.Battle.Symbols, key)
+			}
+		}
+	}
+}
+
 // Called only after the typed op24 was confirmed by a town-side client report.
 func (s *Service) commitCurrentFiendWarReturnLocked(p *gameSession, r *runtimeDungeonState) error {
 	if r == nil || r.raidEntry == nil || r.raidEntry.ChannelType != 42 {
 		return nil
 	}
 	s.raidMu.Lock()
-	defer s.raidMu.Unlock()
 	bstate := s.raids[r.raidEntry.RaidKey]
 	if bstate == nil || bstate.Battle == nil || bstate.Battle.FiendWar == nil || bstate.Battle.InstanceID != r.raidEntry.InstanceID || bstate.Battle.MemberAccounts[p.selectedCharacterID] != s.accountIDForSession(p) {
+		s.raidMu.Unlock()
 		return fmt.Errorf("超时空回城提交归属失效")
 	}
 	b := bstate.Battle
 	next := b.FiendWar.Clone()
 	next.MemberAreas[p.selectedCharacterID] = int(r.townReturnTransition.AreaID)
-	if r.Session.Snapshot().Run.Status == worldmap.DungeonRunActive {
+	if r.Session.Snapshot().Run.Status == worldmap.DungeonRunActive && !currentFiendWarRunClearedFor(b, r, p.selectedCharacterID) {
 		next.ImprisonMember(p.selectedCharacterID, time.Now())
 	}
 	b.FiendWar = next
 	b.ProgressVersion++
+	s.raidMu.Unlock()
+	clearClientWipedFiendWarBossSymbols(p)
 	return nil
 }
 func (s *Service) queueCurrentFiendWarMaintenance() {
@@ -140,20 +168,31 @@ func (s *Service) queueCurrentFiendWarMaintenance() {
 		}
 	}
 	s.raidMu.Unlock()
-	var peers []*gameSession
 	for _, id := range ids {
-		if p, ok := s.onlineGameSession(id); ok {
-			peers = append(peers, p)
+		identity, ok := s.onlineGameSessionCharacterSnapshot(id)
+		if !ok {
+			continue
 		}
-	}
-	for _, p := range peers {
-		go func(p *gameSession) {
-			ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
-			defer cancel()
-			if err := s.callGameSession(ctx, p, "超时空战场维护", func() error { return s.maintainCurrentFiendWarSession(p) }); err != nil {
-				s.logGameEvent(p, "超时空维护等待重试", "error", err)
+		peer := identity.session
+		pending := &peer.raidRefresh.fiendWarMaintenancePending
+		if !pending.CompareAndSwap(false, true) {
+			continue
+		}
+		release := func() { pending.Store(false) }
+		run := func() error {
+			defer release()
+			if !s.boundGameSessionCharacterCurrent(identity) {
+				return nil
 			}
-		}(p)
+			if err := s.maintainCurrentFiendWarSession(peer); err != nil {
+				s.logGameEvent(peer, "超时空维护等待重试", "error", err)
+			}
+			return nil
+		}
+		if err := s.tryPostGameSessionCharacterEventWithDiscard(peer, "超时空战场维护", identity.character, identity.generation, run, release); err != nil {
+			release()
+			s.logGameEvent(peer, "超时空维护投递失败", "source", "raid-clock", "error", err)
+		}
 	}
 }
 func (s *Service) maintainCurrentFiendWarSession(p *gameSession) error {
@@ -184,15 +223,16 @@ func (s *Service) maintainCurrentFiendWarSession(p *gameSession) error {
 		retreat = b.FiendWarRetreatRuns[e.RunID]
 		exit = b.PhaseCompleted || b.TimedOut || !owned || ok && !b.FiendWar.Areas[a.Index].Deadline.After(time.Now()) || cleared || retreat
 	}
-	var snapshot runtimeRaidState
-	if state != nil {
-		snapshot = cloneRuntimeRaidState(*state)
-	}
-	s.raidMu.Unlock()
-	p.dungeon.mu.Unlock()
+	// The common in-progress tick must not copy the aggregate. Resolve every
+	// no-op gate first, then snapshot only for an actual exit path.
 	if !exit || pending && (!retreat || op24Sent) {
+		s.raidMu.Unlock()
+		p.dungeon.mu.Unlock()
 		return nil
 	}
+	snapshot := cloneRuntimeRaidState(*state)
+	s.raidMu.Unlock()
+	p.dungeon.mu.Unlock()
 	if snapshot.Battle != nil && (snapshot.Battle.PhaseCompleted || snapshot.Battle.TimedOut) {
 		if err := s.sendCurrentRaidProgressProjection(p, snapshot, false, false); err != nil {
 			return err

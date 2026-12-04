@@ -82,6 +82,9 @@ func cloneCurrentAntonRewardFlow(f *currentAntonRewardFlow) *currentAntonRewardF
 			if card != nil {
 				c := *card
 				c.Plan = cloneCurrentAntonRewardPlan(card.Plan)
+				if card.RefreshListTypes != nil {
+					c.RefreshListTypes = append([]byte{}, card.RefreshListTypes...)
+				}
 				out[id] = &c
 			}
 		}
@@ -233,6 +236,7 @@ func (s *Service) freezeCurrentAntonRewardFlowLocked(state runtimeRaidState) (er
 		if card != nil {
 			copy := *card
 			copy.Plan = cloneCurrentAntonRewardPlan(card.Plan)
+			copy.RefreshListTypes = append([]byte(nil), card.RefreshListTypes...)
 			f.Party[id] = &copy
 		}
 	}
@@ -514,6 +518,7 @@ func (s *Service) advanceCurrentAntonRewardFlows(now time.Time, roll func(int64)
 				if grantErr == nil {
 					markCurrentRaidCardCommitted(card, now, false)
 					card.Plan.FateGranted = granted.Plan.FateGranted
+					recordCurrentAntonRewardCardRefresh(card, granted)
 				} else {
 					deferCurrentRaidRewardOwner(f, owner.CharacterID, now)
 				}

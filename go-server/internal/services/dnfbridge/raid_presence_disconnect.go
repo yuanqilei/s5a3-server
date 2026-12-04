@@ -3,6 +3,7 @@ package dnfbridge
 import (
 	"context"
 	"longheng.io/server/internal/modules/dnf/raid"
+	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ func (s *Service) noteCurrentRaidDisconnect(identity boundGameSessionCharacter) 
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), currentRepositorySnapshotTimeout)
-	owner, found, err := g.Character.Load(ctx, strconv.Itoa(int(identity.character)))
+	owner, found, err := dnfrepo.LoadCharacterIdentity(ctx, g.Character, strconv.Itoa(int(identity.character)))
 	cancel()
 	if err != nil || !found || owner.CharacterID != strconv.Itoa(int(identity.character)) || owner.AccountID != account {
 		return
@@ -125,6 +126,7 @@ func (s *Service) noteCurrentRaidDisconnect(identity boundGameSessionCharacter) 
 	}
 	s.currentRaidDisconnects[identity.character] = currentRaidDisconnectSeat{Raid: state, RaidKey: state.RaidKey, CharacterID: identity.character, Session: session, Generation: identity.generation, AccountID: account, InstanceID: instance, DisconnectedAt: now, ExpiresAt: now.Add(time.Duration(seconds) * time.Second)}
 	state.Members[idx].UserState = 0
+	state.rosterGeneration++
 	s.mu.Unlock()
 	copy := cloneRuntimeRaidState(*state)
 	s.raidMu.Unlock()
@@ -182,6 +184,7 @@ func (s *Service) restoreCurrentRaidPresence(session *gameSession) {
 		b.ProgressVersion++
 	}
 	state.Members[runtimeRaidMemberIndex(*state, identity.character)].UserState = 1
+	state.rosterGeneration++
 	s.mu.Unlock()
 	copy := cloneRuntimeRaidState(*state)
 	s.raidMu.Unlock()
@@ -198,8 +201,11 @@ func (s *Service) expireCurrentRaidDisconnectSeats(now time.Time) {
 	s.raidMu.Lock()
 	for id, seat := range s.currentRaidDisconnects {
 		state := s.raids[seat.RaidKey]
-		if state == nil || state != seat.Raid || runtimeRaidMemberIndex(*state, id) < 0 {
+		if state == nil || state != seat.Raid || s.runtimeRaidByMemberLocked(id) != state {
 			delete(s.currentRaidDisconnects, id)
+			continue
+		}
+		if state.Starting {
 			continue
 		}
 		if state.Battle != nil && seat.InstanceID != "" && state.Battle.InstanceID != seat.InstanceID {
@@ -212,6 +218,7 @@ func (s *Service) expireCurrentRaidDisconnectSeats(now time.Time) {
 		if online && !now.Before(seat.DisconnectedAt) && now.Before(seat.ExpiresAt) {
 			delete(s.currentRaidDisconnects, id)
 			state.Members[runtimeRaidMemberIndex(*state, id)].UserState = 1
+			state.rosterGeneration++
 			s.mu.Unlock()
 			changed[state.RaidKey] = cloneRuntimeRaidState(*state)
 			continue

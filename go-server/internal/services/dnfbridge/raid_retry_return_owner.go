@@ -54,6 +54,7 @@ type currentRaidRetrySceneGates struct {
 	preDungeonContextPlayerStateSent        bool
 	postStartMapPlayerStateSent             bool
 	deferredDungeonUserStateObjectKey       uint16
+	dungeonUserStateActive                  bool
 	currentFinishLoadingStateSent           bool
 	currentFinishLoadingCompletionSent      bool
 	postFinishLoadingPlayerStateSent        bool
@@ -69,7 +70,7 @@ type currentRaidRetrySceneGates struct {
 
 func captureCurrentRaidRetrySceneGates(session *gameSession) currentRaidRetrySceneGates {
 	finishGates := session.finishLoadingGateSnapshot()
-	return currentRaidRetrySceneGates{selectorReturnPresence: session.selectorReturnPresence, sceneBootstrapTailPacketIndex: session.sceneBootstrapTailPacketIndex, sceneBootstrapTailObjectMode1Pending: session.sceneBootstrapTailObjectMode1Pending, sceneBootstrapTailPostStage: session.sceneBootstrapTailPostStage, confirmedDungeonReturnStatePending: session.confirmedDungeonReturnStatePending, initialTownRouteCharacterID: session.initialTownRouteCharacterID, initialTownRouteStage: session.initialTownRouteStage, initialTownLocationNotificationsSent: session.initialTownLocationNotificationsSent, initialTownQuestSnapshotsSent: session.initialTownQuestSnapshotsSent, initialTownSkillInfoPrepared: session.initialTownSkillInfoPrepared, initialTownSkillInfoSent: session.initialTownSkillInfoSent, initialTownSkillInfo: session.initialTownSkillInfo, initialTownLegacySceneReadyAccepted: session.initialTownLegacySceneReadyAccepted, initialTownAdventureOverheadRefreshSent: session.initialTownAdventureOverheadRefreshSent, initialTownCombatPowerAffixesSent: session.initialTownCombatPowerAffixesSent, townSceneReadyCharacterID: session.townSceneReadyCharacterID, townActorOwnerChannel: session.townActorOwnerChannel, sceneBootstrapTailDeferred: session.sceneBootstrapTailDeferred, sceneBootstrapTailSent: session.sceneBootstrapTailSent, runtimeAfterBlacklistSent: session.runtimeAfterBlacklistSent, runtimeFinishLoadingGateSent: session.runtimeFinishLoadingGateSent, fpsFinishLoadingGateSent: session.fpsFinishLoadingGateSent, selectedUserInfoRefreshSent: session.selectedUserInfoRefreshSent, selectedUserInfoMode3Sent: session.selectedUserInfoMode3Sent, currentSceneObjectListSent: session.currentSceneObjectListSent, selectedItemListRefreshSent: session.selectedItemListRefreshSent, selectedItemListBootstrapCharacterID: session.selectedItemListBootstrapCharacterID, selectedEquipmentUpdateSent: session.selectedEquipmentUpdateSent, selectedCreatureStateTableSent: session.selectedCreatureStateTableSent, selectedRentalWalletStateSent: session.selectedRentalWalletStateSent, expertJobInfoCharacterID: session.expertJobInfoCharacterID, selectPreviewActorRemoved: session.selectPreviewActorRemoved, preDungeonContextPlayerStateSent: session.preDungeonContextPlayerStateSent, postStartMapPlayerStateSent: session.postStartMapPlayerStateSent, deferredDungeonUserStateObjectKey: session.deferredDungeonUserStateObjectKey, currentFinishLoadingStateSent: finishGates.State, currentFinishLoadingCompletionSent: finishGates.Completion, postFinishLoadingPlayerStateSent: finishGates.PostFinish, returnTownFinishLoadingAckOnly: session.returnTownFinishLoadingAckOnly, enterSelectDungeonSent: session.enterSelectDungeonSent, enterSelectDungeonAckSent: session.enterSelectDungeonAckSent, enterSelectDungeonContextSent: session.enterSelectDungeonContextSent, backToVillageEnterSelectPending: session.backToVillageEnterSelectPending, townSelectorOriginSnapshot: session.townSelectorOriginSnapshot, townSelectorOriginBound: session.townSelectorOriginBound, townPositionSnapshot: session.townPositionSnapshot}
+	return currentRaidRetrySceneGates{selectorReturnPresence: session.selectorReturnPresence, sceneBootstrapTailPacketIndex: session.sceneBootstrapTailPacketIndex, sceneBootstrapTailObjectMode1Pending: session.sceneBootstrapTailObjectMode1Pending, sceneBootstrapTailPostStage: session.sceneBootstrapTailPostStage, confirmedDungeonReturnStatePending: session.confirmedDungeonReturnStatePending, initialTownRouteCharacterID: session.initialTownRouteCharacterID, initialTownRouteStage: session.initialTownRouteStage, initialTownLocationNotificationsSent: session.initialTownLocationNotificationsSent, initialTownQuestSnapshotsSent: session.initialTownQuestSnapshotsSent, initialTownSkillInfoPrepared: session.initialTownSkillInfoPrepared, initialTownSkillInfoSent: session.initialTownSkillInfoSent, initialTownSkillInfo: session.initialTownSkillInfo, initialTownLegacySceneReadyAccepted: session.initialTownLegacySceneReadyAccepted, initialTownAdventureOverheadRefreshSent: session.initialTownAdventureOverheadRefreshSent, initialTownCombatPowerAffixesSent: session.initialTownCombatPowerAffixesSent, townSceneReadyCharacterID: session.townSceneReadyCharacterID, townActorOwnerChannel: session.townActorOwnerChannel, sceneBootstrapTailDeferred: session.sceneBootstrapTailDeferred, sceneBootstrapTailSent: session.sceneBootstrapTailSent, runtimeAfterBlacklistSent: session.runtimeAfterBlacklistSent, runtimeFinishLoadingGateSent: session.runtimeFinishLoadingGateSent, fpsFinishLoadingGateSent: session.fpsFinishLoadingGateSent, selectedUserInfoRefreshSent: session.selectedUserInfoRefreshSent, selectedUserInfoMode3Sent: session.selectedUserInfoMode3Sent, currentSceneObjectListSent: session.currentSceneObjectListSent, selectedItemListRefreshSent: session.selectedItemListRefreshSent, selectedItemListBootstrapCharacterID: session.selectedItemListBootstrapCharacterID, selectedEquipmentUpdateSent: session.selectedEquipmentUpdateSent, selectedCreatureStateTableSent: session.selectedCreatureStateTableSent, selectedRentalWalletStateSent: session.selectedRentalWalletStateSent, expertJobInfoCharacterID: session.expertJobInfoCharacterID, selectPreviewActorRemoved: session.selectPreviewActorRemoved, preDungeonContextPlayerStateSent: session.preDungeonContextPlayerStateSent, postStartMapPlayerStateSent: session.postStartMapPlayerStateSent, deferredDungeonUserStateObjectKey: session.deferredDungeonUserStateObjectKey, dungeonUserStateActive: session.dungeonUserStateActive.Load(), currentFinishLoadingStateSent: finishGates.State, currentFinishLoadingCompletionSent: finishGates.Completion, postFinishLoadingPlayerStateSent: finishGates.PostFinish, returnTownFinishLoadingAckOnly: session.returnTownFinishLoadingAckOnly, enterSelectDungeonSent: session.enterSelectDungeonSent, enterSelectDungeonAckSent: session.enterSelectDungeonAckSent, enterSelectDungeonContextSent: session.enterSelectDungeonContextSent, backToVillageEnterSelectPending: session.backToVillageEnterSelectPending, townSelectorOriginSnapshot: session.townSelectorOriginSnapshot, townSelectorOriginBound: session.townSelectorOriginBound, townPositionSnapshot: session.townPositionSnapshot}
 }
 func (g currentRaidRetrySceneGates) restore(session *gameSession) {
 	session.selectorReturnPresence = g.selectorReturnPresence
@@ -107,6 +108,7 @@ func (g currentRaidRetrySceneGates) restore(session *gameSession) {
 	session.preDungeonContextPlayerStateSent = g.preDungeonContextPlayerStateSent
 	session.postStartMapPlayerStateSent = g.postStartMapPlayerStateSent
 	session.deferredDungeonUserStateObjectKey = g.deferredDungeonUserStateObjectKey
+	session.dungeonUserStateActive.Store(g.dungeonUserStateActive)
 	session.setFinishLoadingGates(finishLoadingGates{State: g.currentFinishLoadingStateSent, Completion: g.currentFinishLoadingCompletionSent, PostFinish: g.postFinishLoadingPlayerStateSent})
 	session.returnTownFinishLoadingAckOnly = g.returnTownFinishLoadingAckOnly
 	session.enterSelectDungeonSent = g.enterSelectDungeonSent
@@ -155,6 +157,12 @@ func (s *Service) captureCurrentRaidRetryReturnOwners(leader *gameSession, runti
 			peer.dungeon.mu.Lock()
 			defer peer.dungeon.mu.Unlock()
 			old := peer.dungeon.runtime
+			// A member may already have returned to town without leaving the
+			// party. There is no completed owner to retire or restore for them;
+			// the ordinary entry preflight still validates their town state.
+			if runtime.raidEntry == nil && old == nil {
+				return nil
+			}
 			valid := old != nil && s.currentCompletedDungeonActionReady(peer, old)
 			if runtime.raidEntry != nil {
 				valid = valid && old.raidEntry != nil &&
@@ -209,21 +217,28 @@ func (s *Service) restoreCurrentRaidRetryReturnOwners(leader *gameSession, owner
 				peer.dungeon.mu.Unlock()
 				return nil
 			}
-			peer.dungeon.runtime = owner.runtime
+			setSessionDungeonRuntimeLocked(peer, owner.runtime)
 			setCurrentAikenSupportTitleProjection(peer, owner.runtime)
 			if !s.currentCompletedDungeonActionReady(peer, owner.runtime) {
-				peer.dungeon.runtime = nil
+				setSessionDungeonRuntimeLocked(peer, nil)
 				setCurrentAikenSupportTitleProjection(peer, nil)
 				peer.dungeon.mu.Unlock()
 				return nil
 			}
 			if scene, ok := owner.runtime.Session.Scene(); ok {
 				s.adoptPartyDungeonInstance(peer, owner.runtime, scene)
+				if owner.runtime.secretShopChecked && owner.runtime.secretShop != nil {
+					// A refused retry restores the completed room and its frozen
+					// merchant; retirement already removed the old client NPC.
+					owner.runtime.secretShopRetryPending = true
+					s.retryPendingCurrentSecretShopLocked(peer, owner.runtime, scene)
+				}
 			}
 			peer.townMu.Lock()
 			owner.gates.restore(peer)
 			peer.townMu.Unlock()
 			peer.dungeon.mu.Unlock()
+			synchronizeDungeonEntryTownFence(peer)
 			if s.onlinePlayers != nil {
 				s.onlinePlayers.LeaveAreaSession(owner.character, peer)
 			}

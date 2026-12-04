@@ -64,6 +64,12 @@ func (s *mysqlSettingsStore) GuildSnapshotNamespace() *r.GuildSnapshotNamespace 
 }
 
 func (s *mysqlSettingsStore) LoadGuildSnapshotRevision(ctx context.Context) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	table, err := s.router.readTable(mysqlSettingsTable, r.GuildRegistryScope)
 	if err != nil {
 		return "", false, err
@@ -72,27 +78,105 @@ func (s *mysqlSettingsStore) LoadGuildSnapshotRevision(ctx context.Context) (str
 	if err != nil {
 		return "", false, err
 	}
-	var digest sql.NullString
 	// Fingerprinting the exact source also observes GM/legacy writers and
 	// equal timestamps. Only the fixed-size digest crosses the SQL connection.
-	query := "SELECT SHA2(v.entry_value, 256) FROM " + table + " s LEFT JOIN " + values + " v ON v.scope=s.scope AND v.entry_key='state' WHERE s.scope = ?"
-	if s.router.storedGuildFingerprint {
-		fingerprints, tableErr := s.router.readTable(guildFingerprintTable, r.GuildRegistryScope)
-		if tableErr != nil {
-			return "", false, tableErr
-		}
-		// Source deletion/TRUNCATE cannot expose an orphan sidecar. Missing
-		// sidecar facts use the exact source rather than an empty registry.
-		query = "SELECT COALESCE(f.fingerprint,CAST(SHA2(v.entry_value, 256) AS BINARY)) FROM " + table + " s LEFT JOIN " + values + " v ON v.scope=s.scope AND v.entry_key='state' LEFT JOIN " + fingerprints + " f ON f.scope=v.scope WHERE s.scope = ?"
+	sourceQuery := "SELECT SHA2(v.entry_value, 256) FROM " + table + " s LEFT JOIN " + values + " v ON v.scope=s.scope AND v.entry_key='state' WHERE s.scope = ?"
+	if !s.router.storedGuildFingerprint {
+		return scanGuildSnapshotSourceDigest(ctx, s.router.db, sourceQuery)
 	}
-	err = s.router.db.QueryRowContext(ctx, query, r.GuildRegistryScope).Scan(&digest)
-	if err != nil && s.router.storedGuildFingerprint {
+	fingerprints, tableErr := s.router.readTable(guildFingerprintTable, r.GuildRegistryScope)
+	if tableErr != nil {
+		return "", false, tableErr
+	}
+
+	// Stage 1 checks source key existence via the primary key index without
+	// touching off-page LONGTEXT chains on dnf_setting_values, while guarding
+	// against orphan sidecar rows after a source DELETE/TRUNCATE.
+	fastQuery := "SELECT EXISTS(SELECT 1 FROM " + values + " e WHERE e.scope=s.scope AND e.entry_key='state'), f.fingerprint FROM " + table + " s LEFT JOIN " + fingerprints + " f ON f.scope=s.scope WHERE s.scope = ?"
+	execDB := s.router.db
+	if guildRevisionHasTransaction(execDB) {
+		return loadGuildSnapshotRevisionSnapshot(ctx, execDB, sourceQuery, fastQuery)
+	}
+
+	// The common case is one self-consistent SELECT. InnoDB gives that single
+	// statement its own read view, so a sidecar hit no longer needs an explicit
+	// REPEATABLE READ transaction, BEGIN or COMMIT.
+	var hasValue bool
+	var fp sql.NullString
+	hasValue, fp, err = scanGuildSnapshotFingerprint(ctx, execDB, fastQuery)
+	if err != nil {
 		if guildFingerprintOptionalSchemaError(err) {
-			fallback := *s
-			fallback.router.storedGuildFingerprint = false
-			return fallback.LoadGuildSnapshotRevision(ctx)
+			return scanGuildSnapshotSourceDigest(ctx, execDB, sourceQuery)
 		}
+		if err == sql.ErrNoRows {
+			return "", false, nil
+		}
+		return "", false, err
 	}
+	if !hasValue {
+		// Settings scope row exists without a 'state' value row: match the
+		// legacy NULL digest semantics and never expose an orphan fingerprint.
+		return "", true, nil
+	}
+	if fp.Valid {
+		return fp.String, true, nil
+	}
+
+	// A missing sidecar fingerprint is the rare path. Re-enter a read-only
+	// REPEATABLE READ snapshot and repeat Stage 1 there so the existence/orphan
+	// guard and SHA2 fallback observe one snapshot, including after TRUNCATE.
+	if beginner, ok := execDB.(sqlTxBeginner); ok {
+		tx, txErr := beginObservedSQLTransaction(ctx, beginner, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if txErr != nil {
+			return "", false, txErr
+		}
+		defer tx.Rollback()
+		scoped := newSQLTransactionDB(tx.Tx, execDB)
+		result, found, loadErr := loadGuildSnapshotRevisionSnapshot(ctx, scoped, sourceQuery, fastQuery)
+		if loadErr != nil {
+			return "", false, loadErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return "", false, commitErr
+		}
+		return result, found, nil
+	}
+	// Minimal read-only adapters that cannot begin a transaction retain the
+	// previous two-statement capability. Production adapters all expose BeginTx.
+	return scanGuildSnapshotSourceDigest(ctx, execDB, sourceQuery)
+}
+
+func loadGuildSnapshotRevisionSnapshot(ctx context.Context, database SQLDB, sourceQuery, fastQuery string) (string, bool, error) {
+	hasValue, fp, err := scanGuildSnapshotFingerprint(ctx, database, fastQuery)
+	if err != nil {
+		if guildFingerprintOptionalSchemaError(err) {
+			return scanGuildSnapshotSourceDigest(ctx, database, sourceQuery)
+		}
+		if err == sql.ErrNoRows {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if !hasValue {
+		return "", true, nil
+	}
+	if fp.Valid {
+		return fp.String, true, nil
+	}
+	// Stage 2 shares the caller-owned snapshot with Stage 1.
+	return scanGuildSnapshotSourceDigest(ctx, database, sourceQuery)
+}
+
+func scanGuildSnapshotFingerprint(ctx context.Context, database SQLDB, query string) (bool, sql.NullString, error) {
+	var hasValue bool
+	var fp sql.NullString
+	err := database.QueryRowContext(ctx, query, r.GuildRegistryScope).Scan(&hasValue, &fp)
+	return hasValue, fp, err
+}
+
+func scanGuildSnapshotSourceDigest(ctx context.Context, db SQLDB, query string) (string, bool, error) {
+	var digest sql.NullString
+	err := db.QueryRowContext(ctx, query, r.GuildRegistryScope).Scan(&digest)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}
@@ -100,4 +184,16 @@ func (s *mysqlSettingsStore) LoadGuildSnapshotRevision(ctx context.Context) (str
 		return "", false, err
 	}
 	return digest.String, true, nil
+}
+
+// Inspect wrappers without starting a nested transaction.
+func guildRevisionHasTransaction(database SQLDB) bool {
+	switch db := database.(type) {
+	case sqlTransactionDB, *sqlTransactionDB:
+		return true
+	case *ObservedSQLDB:
+		return db != nil && guildRevisionHasTransaction(db.SQLDB)
+	default:
+		return false
+	}
 }

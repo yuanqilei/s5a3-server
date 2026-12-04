@@ -71,11 +71,7 @@ func (s *Service) releaseAccountEditAdmission(session *gameSession) {
 
 func (s *Service) administrativeAccountEditStatus(account string) (*adminapi.AccountEditStatus, error) {
 	if _, ok := s.accountEditFence(); !ok {
-		// S5GM_EDIT_FALLBACK：本部署是直连登录、没开 DNFBRIDGE_GM_EDIT_PROTECTION（开了会锁死
-		// 不带登录令牌的连接），fence 永远不存在。这里用会话表判忙兜底，
-		// 让面板的写操作至少能判断「这个账号现在有没有人在线」。
-		// 严格模式下用不到这一段，上游语义不受影响。
-		return s.s5GMAccountEditFallback(account)
+		return nil, errors.New("account edit protection unavailable")
 	}
 	if account == "" || len(account) > 128 || strings.TrimSpace(account) != account {
 		return nil, errors.New("invalid account identity")

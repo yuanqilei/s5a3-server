@@ -39,11 +39,7 @@ func (s *Service) releaseCharacterEditAdmission(session *gameSession) {
 }
 
 func (s *Service) administrativeCharacterEditStatus(account string, character uint16) (*adminapi.CharacterEditStatus, error) {
-	if _, ok := s.accountEditFence(); !ok {
-		// S5GM_EDIT_FALLBACK：同 account 侧，fence 在直连模式下不存在，用会话表兜底
-		return s.s5GMCharacterEditFallback(account, character)
-	}
-	if character == 0 || account == "" || len(account) > 128 || strings.TrimSpace(account) != account {
+	if _, ok := s.accountEditFence(); !ok || character == 0 || account == "" || len(account) > 128 || strings.TrimSpace(account) != account {
 		return nil, errors.New("character edit protection unavailable")
 	}
 	out := &adminapi.CharacterEditStatus{Protocol: adminapi.CharacterEditProtocol, AccountID: account, CharacterID: character}

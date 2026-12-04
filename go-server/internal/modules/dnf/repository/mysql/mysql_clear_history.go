@@ -97,16 +97,30 @@ func (s *mysqlCharStore) QueryClears(ctx context.Context, q moderation.Query) (m
 		return out, err
 	}
 	defer rows.Close()
-	for rows.Next() {
+	{
 		var c moderation.ClearStats
-		if err := rows.Scan(&c.AccountID, &c.CharacterID, &c.CharacterName, &c.DungeonID, &c.DungeonName, &c.Difficulty, &c.Count, &c.LastClearAt, &c.FastestMS, &c.AverageMS, &c.PeakHourly, &c.FatigueSpent, &c.AverageFatigue, &c.FatigueSamples); err != nil {
-			return out, err
+		dest := []any{&c.AccountID, &c.CharacterID, &c.CharacterName, &c.DungeonID, &c.DungeonName, &c.Difficulty, &c.Count, &c.LastClearAt, &c.FastestMS, &c.AverageMS, &c.PeakHourly, &c.FatigueSpent, &c.AverageFatigue, &c.FatigueSamples}
+		for rows.Next() {
+			c = moderation.ClearStats{}
+			if err := rows.Scan(dest...); err != nil {
+				return out, err
+			}
+			out.Rows = append(out.Rows, c)
 		}
-		out.Rows = append(out.Rows, c)
 	}
 	if len(out.Rows) > q.Limit {
 		out.HasMore = true
 		out.Rows = out.Rows[:q.Limit]
 	}
 	return out, rows.Err()
+}
+
+func (s *mysqlCharStore) HasDungeonClearSince(ctx context.Context, character string, dungeon int64, since time.Time) (bool, error) {
+	table, err := s.router.writeTable("clear_history", character)
+	if err != nil {
+		return false, err
+	}
+	var cleared bool
+	err = s.router.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+" WHERE character_id=? AND dungeon_id=? AND finished_at>=?)", character, dungeon, since.UTC()).Scan(&cleared)
+	return cleared, err
 }

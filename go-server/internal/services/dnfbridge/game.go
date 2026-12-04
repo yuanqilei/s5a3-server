@@ -28,6 +28,8 @@ type gameSession struct {
 	accountFriendRefreshAt     time.Time                     // selected-character event owner
 	accountFriendPendingBody   []byte                        // immutable last successfully sent projection
 	townMoveMu                 sync.Mutex
+	visualMoveMu               sync.Mutex
+	visualThrottle             map[townMoveKey]*townThrottleState
 	townMoves                  map[townMoveKey]*townMovePending
 	growthTicketPending        *privateGrowthPending // selected-character event owner only
 	// Invalidates initial peer placement without taking another session dungeon lock under the wire lock.
@@ -41,6 +43,7 @@ type gameSession struct {
 	partyDeaths               partyDungeonDeathQueue     // bounded, separately locked delivery mailbox
 	launcherCharacterID       uint16                     // serial event owner; verified selection only
 	launcherCharacterName     string                     // never updated by peer profile reads
+	launcherLastReasonCode    string                     // guarded by townMu
 	// Only the active Aiken instance may project the private support title's
 	// combat definition. Equipment in durable storage always keeps its neutral ID.
 	aikenSupportTitleActive atomic.Bool
@@ -49,16 +52,20 @@ type gameSession struct {
 	privateFestivalCommittedSerial    uint64                         // protected by Service.mu; survives character switches
 	dungeonPermissionMigrationAccount string                         // 只记本会话已完成归并的账号，不缓存权限值。
 	peerProfileSubscription           currentPeerProfileSubscription // protected by Service.mu
-	accountRank                       gameAccountRankState           // 限流和请求号由会话循环访问。
-	battlePassLast                    time.Time                      // 战令预览限流，仅会话循环访问。
-	playerStats                       gamePlayerStatsState           // 请求/缓存只由会话循环使用，busy跨工作协程。
-	professionChangeMu                sync.Mutex
-	professionChangePending           *currentProfessionChangePending
-	pendingItemExpiryProjection       *currentItemExpiryProjection          // selected-character event loop only
-	fiendWarPendingMove               *currentFiendWarMovePlan              // 由 townMu / 当前会话事件循环保护。
-	fiendWarAdmissionDiagnosticKey    currentFiendWarAdmissionDiagnosticKey // 由 townMu 保护；只保留最近一次 queue 诊断。
-	fiendWarProjection                currentFiendWarProjection
-	pvpClientGameType                 uint32 // 本次客户端选择的匹配类型，原子读取与更新。
+	// CMD1497 reuses the page cursor only for the exact viewer character and
+	// target in this session. The cursor advances after a successful send.
+	peerBuffInspectMu              sync.Mutex
+	peerBuffInspectCursor          peerBuffInspectionCursor
+	accountRank                    gameAccountRankState // 限流和请求号由会话循环访问。
+	battlePassLast                 time.Time            // 战令预览限流，仅会话循环访问。
+	playerStats                    gamePlayerStatsState // 请求/缓存只由会话循环使用，busy跨工作协程。
+	professionChangeMu             sync.Mutex
+	professionChangePending        *currentProfessionChangePending
+	pendingItemExpiryProjection    *currentItemExpiryProjection          // selected-character event loop only
+	fiendWarPendingMove            *currentFiendWarMovePlan              // 由 townMu / 当前会话事件循环保护。
+	fiendWarAdmissionDiagnosticKey currentFiendWarAdmissionDiagnosticKey // 由 townMu 保护；只保留最近一次 queue 诊断。
+	fiendWarProjection             currentFiendWarProjection
+	pvpClientGameType              uint32 // 本次客户端选择的匹配类型，原子读取与更新。
 	// 消耗品召唤源租约（[summon apc]），跨副本运行有效，只由本会话事件循环读写。
 	puppetLease                         *currentDungeonPuppetLease
 	auctionLastSearchOpcode             uint16
@@ -117,6 +124,7 @@ type gameSession struct {
 	// timer can send concurrently with the connection reader, so callers
 	// must not allocate a sequence before acquiring this lock.
 	wireMu                  sync.Mutex
+	channelExitWireClosed   bool                      // wireMu; EXIT ACK is the final write on the old scene connection
 	wireWriteContext        context.Context           // wireMu; active logical write budget
 	wireWritePacket         gameWritePacketDiagnostic // wireMu; immediate upper-frame identity only
 	selectTimingMu          sync.Mutex
@@ -125,6 +133,7 @@ type gameSession struct {
 	transportOnce           sync.Once
 	transportCloseOnce      sync.Once
 	transportFailureOnce    sync.Once
+	gameReadCloseOnce       sync.Once // one bounded terminal summary per game socket
 	transportCtx            context.Context
 	transportCancel         context.CancelFunc
 	dproto                  dproto.Session
@@ -138,6 +147,12 @@ type gameSession struct {
 	imageCommunicationNonce           [32]byte
 	imageCommunicationSceneGeneration uint64
 	dungeonDeathBurst                 *currentDungeonDeathBurst // 同一会话事件内的连续击杀；不跨事件保存。
+	questMaterialInbox                questMaterialInboxState
+	// dungeonUserStateActive records that the in-dungeon user-state notification
+	// has activated the local actor. In-dungeon mode0 refreshes must preserve
+	// tail[5]=1 until the dungeon return gates clear it.
+	dungeonUserStateActive atomic.Bool
+	partyMonsterExperience currentPartyMonsterExperienceQueue
 
 	endpointHandshakeMu                     sync.Mutex
 	currentChannelResidentNoticeSent        bool
@@ -146,6 +161,7 @@ type gameSession struct {
 	events                                  *gameSessionEvents
 	characterGeneration                     uint64
 	raidProjection                          currentRaidProjectionOwner
+	raidProfileView                         currentRaidProfileSendView
 	raidRefresh                             currentRaidRefreshQueue
 	raidTableReturn                         currentRaidTableReturnQueue
 	partyRoomMove                           partyRoomMoveQueue
@@ -235,7 +251,6 @@ type gameSession struct {
 	// dungeonPeerActorResent 是"副本内队友 actor 补发"的幂等表（键 = 房间 + 地图 + party）。
 	// 只在 session.dungeonPartyRunMu 下读写，见 dungeon_party_peer_actor_resend.go。
 	dungeonPeerActorResent map[dungeonPeerActorResendKey]bool
-	dungeonPeerRecovery    map[dungeonPeerActorResendKey]*dungeonPeerActorRecovery
 	// vendorInjectEmitted 是"厂商登录相位包注入"的每会话幂等表（键 = 注入表行号）。
 	// 只在 session.wireMu 下读写，见 upper_vendor_inject.go。
 	vendorInjectEmitted                  map[int]bool
@@ -254,7 +269,14 @@ type gameSession struct {
 	// townSceneGeneration changes on every town-scene reset or return. It
 	// fences a deferred op15 from a later scene even when the same character,
 	// town and area are reused. Protected by townMu.
-	townSceneGeneration uint64
+	townSceneGeneration               uint64
+	visualReconcileMu                 sync.Mutex
+	visualScene, visualCharacter      atomic.Uint64
+	visualChatUntil, visualFocusUntil atomic.Int64
+	visualFocus                       atomic.Uint32
+	visualFriends                     atomic.Pointer[townVisualFriends]
+	visualAccountFriends              atomic.Pointer[townVisualFriends]
+	visualRefreshPending              atomic.Bool
 	// tournamentRewardStateRequested 记录"本会话这一轮锦标赛里，客户端已经发来过体长为 0 的
 	// 457（= 翻牌选奖界面已打开、在等选奖）"。它只在 session.dungeon.mu 下读写，只在
 	// handleCurrentTournamentRewardCommand 的空 body 分支置位。3s 兜底自动选奖（source=timer）
@@ -309,6 +331,10 @@ type gameSession struct {
 	selectPreviewActorOwnerChannel       byte
 	selectPreviewActorRemoved            bool
 	preDungeonContextPlayerStateSent     bool
+	weaponSkinDemoLastRequest            time.Time
+	weaponSkinForgeLastRequest           time.Time
+	skinWarehouseSummaryLastRequest      time.Time
+	weaponSkinForgeSelection             weaponSkinForgeSelection
 	snakeDungeonSkillInfo                *currentSnakeDungeonSkillInfo
 	postStartMapPlayerStateSent          bool
 	// 成功写出主背包容器的角色。场景门重置不销毁客户端的全局主背包；
@@ -326,6 +352,7 @@ type gameSession struct {
 	// 见 party_dungeon_loading_barrier.go。
 	pendingPostStartMapMu             sync.Mutex
 	partyLoadingPrepared              *partyLoadingPreparation // own session event loop only
+	partyLoadingSnapshots             atomic.Pointer[partyLoadingSnapshots]
 	pendingPostStartMapPlacement      *pendingPostStartMapPlacement
 	deferredDungeonUserStateObjectKey uint16
 	// finishLoadingMu 保护下面三个 finish-loading 门闩。写点全部在所属会话的
@@ -563,6 +590,8 @@ type townPostTransitionState struct {
 type dungeonSessionState struct {
 	mu              sync.Mutex
 	runtime         *runtimeDungeonState
+	inDungeon       atomic.Bool
+	sceneEpoch      atomic.Uint64
 	runToken        uint64
 	partyRetirement currentDungeonPartyRetirement
 	deathTower      *deathTowerRuntime

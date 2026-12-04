@@ -10,7 +10,9 @@ import (
 	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,27 +39,85 @@ type currentGuildCreateInvitation struct {
 	operationID string
 }
 
+var guildPrimedPeerTTL = 60 * time.Second
+
+type weddingPrimedPeer struct {
+	viewerChar    uint16
+	viewerGen     uint64
+	actorSession  *gameSession
+	actorGen      uint64
+	actorChannel  int
+	directory     byte
+	guildID       uint32
+	appearanceRev uint64
+	expiresAt     time.Time
+}
+
+func (p weddingPrimedPeer) matches(expected weddingPrimedPeer, now time.Time) bool {
+	if p.expiresAt.IsZero() || !now.Before(p.expiresAt) {
+		return false
+	}
+	return p.viewerChar == expected.viewerChar &&
+		p.viewerGen == expected.viewerGen &&
+		p.actorSession == expected.actorSession &&
+		p.actorGen == expected.actorGen &&
+		p.actorChannel == expected.actorChannel &&
+		p.directory == expected.directory &&
+		p.guildID == expected.guildID &&
+		p.appearanceRev == expected.appearanceRev
+}
+
+func guildPrimedPeerExpiry(now time.Time, dynamicExpiresAt time.Time) time.Time {
+	expiresAt := now.Add(guildPrimedPeerTTL)
+	if !dynamicExpiresAt.IsZero() && dynamicExpiresAt.Before(expiresAt) {
+		return dynamicExpiresAt
+	}
+	return expiresAt
+}
+
 type guildSessionState struct {
-	placement             currentGuildPlacementProjection
-	mu                    sync.Mutex
-	purchaseSequence      guildPurchaseSequence
-	teleport              *currentGuildTeleport
-	teleportLast          *currentGuildTeleport
-	pendingName           string
-	nameChecked           bool
-	promotion             string
-	createCommitted       bool
-	createInvitation      *currentGuildCreateInvitation
-	incomingInvitation    *currentGuildInvitation
-	outgoingInvitations   map[*currentGuildInvitation]struct{}
-	lastCreate            *dnfguild.CreateRequest
-	soloOperationID       string
-	memberListRequested   bool
-	presenceRefresh       *currentGuildPresenceRefresh
-	presenceRefreshClosed bool
-	cargoLoadedGuild      uint32
-	cargoLoadedGeneration uint64
-	cargoPending          uint32
+	placement                  currentGuildPlacementProjection
+	mu                         sync.Mutex
+	purchaseSequence           guildPurchaseSequence
+	teleport                   *currentGuildTeleport
+	teleportLast               *currentGuildTeleport
+	pendingName                string
+	nameChecked                bool
+	promotion                  string
+	createCommitted            bool
+	createInvitation           *currentGuildCreateInvitation
+	incomingInvitation         *currentGuildInvitation
+	outgoingInvitations        map[*currentGuildInvitation]struct{}
+	lastCreate                 *dnfguild.CreateRequest
+	soloOperationID            string
+	memberListRequested        bool
+	memberListRequestedAt      time.Time
+	presenceRefresh            *currentGuildPresenceRefresh
+	membershipRefresh          *currentGuildMembershipRefresh
+	essenceRefresh             *currentGuildEssenceRefresh
+	dungeonRefresh             *currentGuildDungeonRefresh
+	membershipRefreshPending   atomic.Bool
+	eventLoopCompletedSeq      atomic.Uint64
+	presenceRefreshClosed      bool
+	lastPresenceRefreshAt      time.Time
+	lastMembershipRefreshAt    time.Time
+	lastEssenceRefreshAt       time.Time
+	lastDungeonRefreshAt       time.Time
+	weddingPrimedPeers         map[uint16]weddingPrimedPeer
+	sameChannelPrimeGuildID    uint32
+	sameChannelPrimeViewerChar uint16
+	sameChannelPrimeViewerGen  uint64
+	sameChannelPrimeCursor     string
+	sameChannelPrimeIncomplete bool
+	weddingPrimeIncomplete     bool
+	sameChannelPrimeRetryAfter map[uint16]time.Time
+	weddingPhaseKnown          bool
+	weddingPhaseChar           uint16
+	weddingPhaseGen            uint64
+	weddingPhase               byte
+	cargoLoadedGuild           uint32
+	cargoLoadedGeneration      uint64
+	cargoPending               uint32
 }
 
 func (s *Service) handleCurrentGuildCreate(session *gameSession, body []byte) error {
@@ -121,10 +181,18 @@ func (s *Service) handleCurrentGuildCreate(session *gameSession, body []byte) er
 		if s.options.guildSoloCreate {
 			create = dnfguild.CreateSolo
 		}
+		endMutation := s.guildMutationGate.Begin()
+		defer endMutation()
 		created, err := create(ctx, repos.Guild, req, s.gameplayNow())
 		if err != nil {
 			return dnfguild.CreateResult{}, err
 		}
+		if created.Guild != nil {
+			s.noteGuildStateMutated(created.Guild.ID)
+		} else {
+			s.noteGuildStateMutated(0)
+		}
+		endMutation()
 		session.guild.lastCreate = &req
 		session.guild.createCommitted = true
 		if invite := session.guild.createInvitation; invite != nil {
@@ -187,6 +255,63 @@ func (s *Service) reserveCurrentGuildParticipants(ctx context.Context, identitie
 	return release, nil
 }
 
+// tryReserveCurrentGuildParticipants atomically validates and installs
+// character asset reservations for all identities without waiting. When any
+// participant is already reserved, no partial reservations are installed and
+// busy=true is returned so callers holding an outer lock (such as a viewer
+// wire mutex) can release it before retrying.
+func (s *Service) tryReserveCurrentGuildParticipants(identities []boundGameSessionCharacter) (func(), bool, error) {
+	ordered := append([]boundGameSessionCharacter(nil), identities...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].character < ordered[j].character })
+	accounts := make([]string, len(ordered))
+	for i, identity := range ordered {
+		accounts[i] = s.accountIDForSession(identity.session)
+	}
+	s.mu.Lock()
+	for i, identity := range ordered {
+		if identity.session == nil || identity.character == 0 ||
+			s.gameSessions[identity.character] != identity.session ||
+			identity.session.selectedCharacterID != identity.character ||
+			identity.session.characterGeneration != identity.generation ||
+			strings.TrimSpace(identity.session.accountID) != accounts[i] {
+			s.mu.Unlock()
+			return nil, false, errDungeonWorldMapUnavailable
+		}
+	}
+	for i, identity := range ordered {
+		if i > 0 && ordered[i-1].character == identity.character {
+			continue
+		}
+		if s.characterAssetReservations[identity.character] != nil {
+			s.mu.Unlock()
+			return nil, true, nil
+		}
+	}
+	if s.characterAssetReservations == nil {
+		s.characterAssetReservations = map[uint16]*currentCharacterAssetReservation{}
+	}
+	held := make([]*currentCharacterAssetReservation, 0, len(ordered))
+	for i, identity := range ordered {
+		if i > 0 && ordered[i-1].character == identity.character {
+			continue
+		}
+		r := &currentCharacterAssetReservation{
+			identity: identity,
+			account:  accounts[i],
+			done:     make(chan struct{}),
+		}
+		s.characterAssetReservations[identity.character] = r
+		held = append(held, r)
+	}
+	s.mu.Unlock()
+	release := func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			s.releaseCurrentCharacterAssets(held[i])
+		}
+	}
+	return release, false, nil
+}
+
 func (s *Service) clearCurrentGuildCreateInvitation(invite *currentGuildCreateInvitation) {
 	if invite.timer != nil {
 		invite.timer.Stop()
@@ -228,6 +353,7 @@ func (s *Service) closeCurrentGuildCreateSession(session *gameSession) {
 	session.guild.lastCreate = nil
 	session.guild.soloOperationID = ""
 	session.guild.memberListRequested = false
+	session.guild.memberListRequestedAt = time.Time{}
 	session.guild.mu.Unlock()
 }
 
@@ -241,8 +367,15 @@ func (s *Service) expireCurrentGuildCreateInvitation(invite *currentGuildCreateI
 	}
 }
 
+var testGuildContextTimeout time.Duration
+var testBeforeGuildPeerWireLock func(kind string)
+
 func (s *Service) currentGuildContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), createWriteTimeout)
+	timeout := createWriteTimeout
+	if testGuildContextTimeout > 0 {
+		timeout = testGuildContextTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 func (s *Service) loadCurrentGuildRegistry(ctx context.Context) (dnfrepo.Group, dnfguild.Registry, error) {
@@ -451,7 +584,7 @@ func (s *Service) handleCurrentGuildCreatePermit(session *gameSession, body []by
 		if !found || target.session.guild.createInvitation != nil || target.session.guild.incomingInvitation != nil {
 			return dnfguild.ErrCharacterNotFound
 		}
-		promoter, found, err := repositories.Character.Load(ctx, id)
+		promoter, found, err := dnfrepo.LoadCharacterIdentity(ctx, repositories.Character, id)
 		if err != nil || !found || promoter.AccountID != s.accountIDForSession(target.session) {
 			return dnfguild.ErrCharacterNotFound
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	dnfrepo "longheng.io/server/internal/modules/dnf/repository"
 	"strconv"
 	"strings"
 	"unicode"
@@ -28,18 +29,41 @@ func onlineRaidCommandKnown(op uint16) bool {
 // Current raid mutations require the actual selected owner and connection
 // generation. A cached numeric character ID alone is not authorization.
 func (s *Service) currentRaidAuthenticated(session *gameSession) bool {
+	_, ok := s.currentRaidViewerIdentity(session)
+	return ok
+}
+
+type currentRaidViewer struct {
+	bound boundGameSessionCharacter
+	account string
+	channelID int
+	channelType byte
+	scene uint64
+}
+
+func (v currentRaidViewer) current(s *Service) bool {
+	session := v.bound.session
+	return s.boundGameSessionCharacterCurrent(v.bound) && session.loginPacketSeen && session.accountFromToken &&
+		s.accountIDForSession(session) == v.account && session.channel.ID == v.channelID &&
+		session.channel.Type == v.channelType && session.sceneBootstrapActorGeneration == v.scene
+}
+
+func (s *Service) currentRaidViewerIdentity(session *gameSession) (currentRaidViewer, bool) {
 	if session == nil || !session.loginPacketSeen || !session.accountFromToken || strings.TrimSpace(session.accountID) == "" {
-		return false
+		return currentRaidViewer{}, false
 	}
 	identity, bound := s.boundGameSessionCharacterSnapshot(session)
 	repos, available := s.repositoryGroup()
 	if !bound || !available || repos.Character == nil {
-		return false
+		return currentRaidViewer{}, false
 	}
+	viewer := currentRaidViewer{bound: identity, account: s.accountIDForSession(session), channelID: session.channel.ID,
+		channelType:session.channel.Type, scene:session.sceneBootstrapActorGeneration}
 	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
 	defer cancel()
-	character, found, err := repos.Character.Load(ctx, strconv.Itoa(int(identity.character)))
-	return err == nil && found && character.AccountID == s.accountIDForSession(session) && s.boundGameSessionCharacterCurrent(identity)
+	id := strconv.Itoa(int(identity.character))
+	character, found, err := dnfrepo.LoadCharacterIdentity(ctx, repos.Character, id)
+	return viewer, err == nil && found && character.CharacterID == id && character.AccountID == viewer.account && viewer.current(s)
 }
 
 func currentRaidNameValid(raw []byte) bool {
@@ -139,13 +163,8 @@ func (s *Service) createCurrentRuntimeRaid(session *gameSession, req raid.Curren
 	if session == nil || session.channel.ID <= 0 || session.channel.ID > 255 || s.channelAdvertiseID() < 0 || s.channelAdvertiseID() > 255 {
 		return runtimeRaidState{}, fmt.Errorf("current raid key owner exceeds native byte fields")
 	}
-	s.raidMu.Lock()
-	defer s.raidMu.Unlock()
-	s.ensureRuntimeRaidMapsLocked()
-	if old := s.runtimeRaidByMemberLocked(sourceID); old != nil {
-		return runtimeRaidState{}, fmt.Errorf("character already owns raid membership")
-	}
-	members := s.initialRuntimeRaidMembersLocked(session, sourceID)
+	// Preload member profiles outside raidMu so repository latency never stalls other raids or channels.
+	members, preload := s.preloadInitialRuntimeRaidMembers(session, sourceID)
 	if req.Route == 2 {
 		for i := range members {
 			members[i].GroupIndex = byte(i + 1)
@@ -155,8 +174,19 @@ func (s *Service) createCurrentRuntimeRaid(session *gameSession, req raid.Curren
 	if req.UIFlags[0] != 0 && len(members) != 1 {
 		return runtimeRaidState{}, fmt.Errorf("single raid has existing party members")
 	}
+	s.raidMu.Lock()
+	defer s.raidMu.Unlock()
+	s.ensureRuntimeRaidMapsLocked()
+	for _, member := range members {
+		if old := s.runtimeRaidByMemberLocked(member.CharID); old != nil {
+			return runtimeRaidState{}, fmt.Errorf("character %d already owns raid membership", member.CharID)
+		}
+	}
+	if !s.initialRuntimeRaidPreloadValidLocked(session, sourceID, preload) {
+		return runtimeRaidState{}, fmt.Errorf("ordinary party or member binding changed during raid creation")
+	}
 	state := runtimeRaidState{RaidKey: s.nextRuntimeRaidKeyLocked(session, sourceID), LeaderID: sourceID, RouteOrRaidType: req.Route, NameBytes: append([]byte(nil), req.NameBytes...), Members: members, CurrentLayout: true, CurrentUIFlags: req.UIFlags}
-	s.raids[state.RaidKey] = &state
+	s.registerRuntimeRaidLocked(&state)
 	return cloneRuntimeRaidState(state), nil
 }
 
@@ -171,7 +201,7 @@ func (s *Service) handleCurrentModifyRaid(session *gameSession, op uint16, body 
 	}
 	s.raidMu.Lock()
 	state := s.runtimeRaidByMemberLocked(selectedCharacterID(session))
-	if state == nil || !state.CurrentLayout || state.LeaderID != selectedCharacterID(session) || state.Started || state.RouteOrRaidType != req.Route || (state.RouteOrRaidType == 2 && req.UIFlags != [2]byte{}) || (req.UIFlags[0] != 0 && len(state.Members) != 1) {
+	if state == nil || !state.CurrentLayout || state.LeaderID != selectedCharacterID(session) || state.Started || state.Starting || state.RouteOrRaidType != req.Route || (state.RouteOrRaidType == 2 && req.UIFlags != [2]byte{}) || (req.UIFlags[0] != 0 && len(state.Members) != 1) {
 		s.raidMu.Unlock()
 		return s.sendRaidCommandFailure(session, op)
 	}
@@ -185,7 +215,13 @@ func (s *Service) handleCurrentModifyRaid(session *gameSession, op uint16, body 
 	if err := s.sendRuntimeRaidMetadata(session, snapshot, 2); err != nil {
 		return err
 	}
-	return s.broadcastRuntimeRaidRefresh(snapshot)
+	// The modifying client expects its compact profile before the roster.
+	ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
+	defer cancel()
+	if err := s.sendCurrentRuntimeRaidProfilesWithBatchForActors(session, snapshot, newCurrentRaidProfileBatch(s, ctx), map[uint16]bool{}); err != nil {
+		s.failRuntimeRaidRecipient(session, "modify_profiles", err)
+	}
+	return s.broadcastRuntimeRaidRoster(snapshot)
 }
 
 func currentRuntimeRaidMembers(state runtimeRaidState) []raid.CurrentMemberRecord {
@@ -210,6 +246,11 @@ func currentRuntimeRaidMembers(state runtimeRaidState) []raid.CurrentMemberRecor
 }
 
 func currentRuntimeRaidMetadata(state runtimeRaidState) raid.CurrentMetadata {
+	status, phase := currentRuntimeRaidStatus(state)
+	return currentRuntimeRaidMetadataWithStatus(state,status,phase)
+}
+
+func currentRuntimeRaidMetadataWithStatus(state runtimeRaidState, status, argument byte) raid.CurrentMetadata {
 	members := currentRuntimeRaidMembers(state)
 	var leader raid.CurrentMemberRecord
 	for _, member := range members {
@@ -218,6 +259,10 @@ func currentRuntimeRaidMetadata(state runtimeRaidState) raid.CurrentMetadata {
 			break
 		}
 	}
+	return raid.CurrentMetadata{RaidKey: state.RaidKey, NameBytes: state.NameBytes, Route: state.RouteOrRaidType, State: status, Phase: argument, Flags: [4]byte{state.CurrentUIFlags[0], state.CurrentUIFlags[1], 0, 0}, Leader: leader, Members: members}
+}
+
+func currentRuntimeRaidStatus(state runtimeRaidState) (byte,byte) {
 	// Newly created groups are native state0: 01DF50E0/01DF6B6A only
 	// enable a normal leader's start control in this state. State1 is the
 	// start transition shown by NOTI587, not the initial recruiting state.
@@ -240,7 +285,7 @@ func currentRuntimeRaidMetadata(state runtimeRaidState) raid.CurrentMetadata {
 			}
 		}
 	}
-	return raid.CurrentMetadata{RaidKey: state.RaidKey, NameBytes: state.NameBytes, Route: state.RouteOrRaidType, State: status, Phase: argument, Flags: [4]byte{state.CurrentUIFlags[0], state.CurrentUIFlags[1], 0, 0}, Leader: leader, Members: members}
+	return status, argument
 }
 
 func buildCurrentRuntimeRaidMetadata(state runtimeRaidState, mode uint32) ([]byte, error) {

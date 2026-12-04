@@ -30,6 +30,15 @@ func (s *Service) freezeCurrentDungeonCardRewardStateLocked(
 	if runtime.settlementCardRewardState != nil {
 		return nil
 	}
+	if runtime.lukeRepeat {
+		// Preserve the ordinary result, retry and exit handshake with empty free and paid rows.
+		plan, err := newDungeonCardRewardPlan(dungeonCardPlanIdentity{CharacterID: strconv.Itoa(int(session.selectedCharacterID)), DungeonID: runtime.Dungeon.ID, MazeIndex: runtime.MazeIndex, RunSeed: runtime.Seed}, "luke_daily_repeat", dungeonCardRewardBundle{}, dungeonCardRewardBundle{})
+		if err != nil {
+			return err
+		}
+		runtime.settlementCardRewardState, err = newDungeonCardState(plan)
+		return err
+	}
 	monsterCatalog, err := s.dungeonMonsterCatalog()
 	if err != nil {
 		return err
@@ -90,7 +99,7 @@ func (s *Service) freezeCurrentDungeonCardRewardStateLocked(
 		character := runtime.Character
 		if owner != session.selectedCharacterID {
 			var loadErr error
-			character, loadErr = s.loadDimensionDropCharacter(owner)
+			character, loadErr = s.loadDimensionDropCareerCharacter(owner)
 			if loadErr != nil {
 				return dungeonCardItemReward{}, false, loadErr
 			}
@@ -651,7 +660,7 @@ func (s *Service) deliverCurrentDungeonSelectedCardRewardLocked(
 			return errDungeonCardAssetOwnerUnavailable
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), createWriteTimeout)
-		character, found, err := repositories.Character.Load(ctx, strconv.Itoa(int(session.selectedCharacterID)))
+		character, found, err := dnfrepo.LoadCharacterMirrorStats(ctx, repositories.Character, strconv.Itoa(int(session.selectedCharacterID)), "gold")
 		cancel()
 		if err != nil {
 			return err

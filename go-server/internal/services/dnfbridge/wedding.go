@@ -400,6 +400,11 @@ func (s *Service) sendCurrentWeddingInfoRecord(session *gameSession, c dnfrepo.C
 	if err != nil {
 		return err
 	}
+	if state, readErr := wedding.Read(c); readErr == nil {
+		if bound, ok := s.boundGameSessionCharacterSnapshot(session); ok && strconv.Itoa(int(bound.character)) == c.CharacterID {
+			s.setSessionKnownWeddingPhase(bound, state.Phase)
+		}
+	}
 	return s.sendGameUpperRawClass(session, currentWeddingInfoNotice, body, 0)
 }
 
@@ -454,7 +459,7 @@ func (s *Service) sendCurrentInitialWeddingState(session *gameSession) error {
 	}
 	if state.Phase != wedding.Single && (state.RelationToken == 0 || state.Phase == wedding.Reserved || state.Phase == wedding.InCeremony) {
 		repos, _ := s.repositoryGroup()
-		partner, found, e := repos.Character.Load(ctx, strconv.FormatInt(state.PartnerID, 10))
+		partner, found, e := dnfrepo.LoadCharacterIdentity(ctx, repos.Character, strconv.FormatInt(state.PartnerID, 10))
 		if e != nil {
 			return e
 		}
@@ -495,7 +500,7 @@ func (s *Service) sendCurrentInitialWeddingState(session *gameSession) error {
 		// Selection owns its own asset reservation. Do not acquire that same
 		// session gate recursively; the pair transaction locks both rows.
 		repos, _ := s.repositoryGroup()
-		partner, found, err := repos.Character.Load(ctx, strconv.FormatInt(state.PartnerID, 10))
+		partner, found, err := dnfrepo.LoadCharacterIdentity(ctx, repos.Character, strconv.FormatInt(state.PartnerID, 10))
 		if err != nil {
 			return err
 		}
@@ -526,6 +531,9 @@ func (s *Service) sendCurrentInitialWeddingState(session *gameSession) error {
 		return err
 	}
 	state, err = wedding.Read(c)
+	if err == nil {
+		s.setSessionKnownWeddingPhase(identity, state.Phase)
+	}
 	if err != nil || state.Phase != wedding.Married {
 		if err != nil {
 			return err

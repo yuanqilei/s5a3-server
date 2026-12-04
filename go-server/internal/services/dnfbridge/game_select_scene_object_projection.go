@@ -206,7 +206,7 @@ func (s *Service) buildCurrentSceneObjectListBodyForSessionInContextWithPolicy(
 			"mode0_actor_state_event_arg", mode0ActorStateEventArg,
 			"mode0_actor_state_event_arg_ok", mode0ActorStateEventArgOK,
 			"mode0_sub20042f0_visual_state", mode0VisualState,
-			"mode0_sub20042f0_normal_town", mode0VisualStateOK && mode0VisualState == currentSceneNormalTownVisualState,
+			"mode0_sub20042f0_normal_town", mode0VisualStateOK && mode0VisualState&^byte(currentAwakeningAvatarUserStateMask) == currentSceneNormalTownVisualState,
 			"mode0_raw_state_source", mode0RawSource,
 			"mode0_raw_state_ok", mode0RawOK,
 			"mode0_raw_state_head_hex", mode0RawHeadHex,
@@ -254,6 +254,8 @@ func (s *Service) currentSceneObjectAdventureOverheadName(
 	return name
 }
 
+const currentSceneObjectTailUserStateOffset = 5
+
 func currentSceneObjectLevelForLog(body []byte) (byte, int, bool) {
 	const nameLenOffset = 5 + 0x47 + 2
 	if len(body) < nameLenOffset+4 {
@@ -265,6 +267,23 @@ func currentSceneObjectLevelForLog(body []byte) (byte, int, bool) {
 		return 0, tailStart, false
 	}
 	return body[tailStart+2], tailStart, true
+}
+
+func setCurrentSceneObjectTailUserState(body []byte, state byte) bool {
+	_, tailStart, ok := currentSceneObjectLevelForLog(body)
+	if !ok || tailStart+currentSceneObjectTailUserStateOffset >= len(body) {
+		return false
+	}
+	body[tailStart+currentSceneObjectTailUserStateOffset] = state
+	return true
+}
+
+func preserveActiveDungeonSceneObjectUserState(session *gameSession, charID uint16, ownerChannel byte, body []byte) bool {
+	if session == nil || charID == 0 || charID != session.selectedCharacterID ||
+		ownerChannel != currentSceneObjectContext || !session.dungeonUserStateActive.Load() {
+		return false
+	}
+	return setCurrentSceneObjectTailUserState(body, currentDungeonPlayerUserState)
 }
 
 func currentSceneObjectRawStateForLog(body []byte) (string, string, uint16, uint16, uint32, uint32, byte, uint32, byte, uint32, bool) {

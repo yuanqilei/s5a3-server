@@ -141,10 +141,14 @@ func currentCleanupExpiredNameTagCard(character *dnfrepo.CharacterRecord) bool {
 	return true
 }
 
+var currentNameTagExpireNowFn = func() int64 {
+	return time.Now().UTC().Unix()
+}
+
 // currentNameTagExpireNow returns the current UTC unix timestamp for name tag
 // expiry comparisons.
 func currentNameTagExpireNow() int64 {
-	return time.Now().UTC().Unix()
+	return currentNameTagExpireNowFn()
 }
 
 // currentIsNameTagItem checks whether the given item template ID is a name tag
@@ -208,7 +212,7 @@ func (s *Service) currentSendNameTagEquipmentSlotRefresh(ctx context.Context, se
 	if !ok || repositories.Equipment == nil {
 		return nil
 	}
-	equipment, found, err := repositories.Equipment.Load(ctx, strconv.Itoa(int(session.selectedCharacterID)))
+	equipment, found, err := dnfrepo.LoadEquipmentEntryKeys(ctx, repositories.Equipment, strconv.Itoa(int(session.selectedCharacterID)), "30")
 	if err != nil || !found {
 		return err
 	}
@@ -267,8 +271,9 @@ func (s *Service) currentSendNameTagActorRefresh(ctx context.Context, session *g
 
 	peerCount := 0
 	if s.onlinePlayers != nil {
-		for _, peer := range s.onlinePlayers.PeersInSameArea(charID) {
-			if peer.Session == nil || peer.Session.conn == nil {
+		actorIdentity, actorBound := s.boundGameSessionCharacterSnapshot(session)
+		for _, peer := range s.onlinePlayers.visualPeers(charID, true, true) {
+			if peer.Session == nil || peer.Session.conn == nil || !actorBound && peer.visualVersion != 0 {
 				continue
 			}
 			peerOwner := currentTownRemoteActorOwnerContext(peer.Session, charID)
@@ -287,10 +292,39 @@ func (s *Service) currentSendNameTagActorRefresh(ctx context.Context, session *g
 				hasCharacter,
 				peerOwner,
 			)
-			if peerErr == nil {
-				peerErr = s.sendGameUpperRawClass(peer.Session, uint16(dnfenum.CmdPacketSetUDPIPPort), peerBody, 0)
-			}
 			if peerErr != nil {
+				s.logWarn("dnfbridge deferred name-tag peer appearance refresh",
+					"actor_char_id", charID,
+					"peer_char_id", peer.CharacterID,
+					"error", peerErr)
+				continue
+			}
+			if peer.Session.events != nil && peer.Session.events.loop != nil {
+				peer := peer
+				queuedBody := append([]byte(nil), peerBody...)
+				var valid func() bool
+				if actorBound {
+					valid = func() bool {
+						return s.boundGameSessionCharacterCurrent(actorIdentity) &&
+							s.onlinePlayers.visualCurrent(peer.CharacterID, charID, peer.visualVersion, true)
+					}
+				}
+				s.queueTownPeerDeliveryPolicy(peer, "town_name_tag_peer_mode0", valid, func() error {
+					if sendErr := s.sendGameUpperRawClass(peer.Session, uint16(dnfenum.CmdPacketSetUDPIPPort), queuedBody, 0); sendErr != nil {
+						s.logWarn("dnfbridge deferred name-tag peer appearance refresh",
+							"actor_char_id", charID,
+							"peer_char_id", peer.CharacterID,
+							"error", sendErr)
+					}
+					return nil
+				}, true, nil)
+				peerCount++
+				continue
+			}
+			if !s.onlinePlayers.visualCurrent(peer.CharacterID, charID, peer.visualVersion, true) {
+				continue
+			}
+			if peerErr := s.sendGameUpperRawClass(peer.Session, uint16(dnfenum.CmdPacketSetUDPIPPort), peerBody, 0); peerErr != nil {
 				s.logWarn("dnfbridge deferred name-tag peer appearance refresh",
 					"actor_char_id", charID,
 					"peer_char_id", peer.CharacterID,

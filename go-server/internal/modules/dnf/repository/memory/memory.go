@@ -29,7 +29,7 @@ func NewMemoryGroup() repository.Group {
 		LevelUpChanges:       levelUpChanges,
 		Activity:             activity,
 		Account:              accounts,
-		AccountInventory:     accountInventory,
+		AccountInventory:     &memoryAccountInventoryStore{accountInventory},
 		Character:            characters,
 		Inventory:            inventory,
 		Equipment:            equipment,
@@ -53,7 +53,7 @@ func NewMemoryGroup() repository.Group {
 		CharacterSkills:      &memoryCharacterSkillUnitOfWork{sharedMu: aggregateTxMu, skills: skills},
 		CharacterProgression: &memoryCharacterProgressionUnitOfWork{levelUpChanges: levelUpChanges, sharedMu: aggregateTxMu, character: characters, skills: skills},
 		QuestMaterialPlan:    &memoryQuestMaterialPreparation{mu: aggregateTxMu, quests: quests, settings: settings},
-		CharacterSettlement:  &memoryCharacterSettlementUnitOfWork{activity: activity, sharedMu: aggregateTxMu, settings: settings, account: accounts, accountInventory: accountInventory, character: characters, quests: quests, inventory: inventory, equipment: equipment, skills: skills, mailbox: mailboxes},
+		CharacterSettlement:  &memoryCharacterSettlementUnitOfWork{activity: activity, sharedMu: aggregateTxMu, settings: settings, account: accounts, accountInventory: accountInventory, character: characters, quests: quests, inventory: inventory, equipment: equipment, skills: skills, mailbox: mailboxes, pets: pets},
 		SemesterClear:        &memorySemesterClearUnitOfWork{sharedMu: aggregateTxMu, character: characters, quest: quests, settings: settings},
 		Guild:                &memoryGuildUnitOfWork{sharedMu: aggregateTxMu, character: characters, settings: settings, inventory: inventory},
 	}

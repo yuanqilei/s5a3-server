@@ -1,47 +1,29 @@
-# 凭据与隐私
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-*.p12
-*.pfx
-id_rsa*
-*.kdbx
-*.dpapi
-
-# 真实数据与备份（DB 结构/迁移脚本 *.sql 需保留，只忽略备份命名）
-*.bak
-*.dump
-*.sql.bak
-/data/
-/data2/
 /runtime/
-player_data/
-
-# 大文件（放 Release / 对象存储）
-*.pvf
-*.npk
-*.zip
-*.7z
-*.rar
+/dist/
+/.cache/
 *.exe
 *.dll
-*.msi
-
-# 临时与构建产物
-build/
-dist/
-out/
-obj/
+*.pdb
 *.log
-*.tmp
-*.swp
+*.dpapi
+*.pem
+*.key
+.env
+.env.*
+!*.example
+Script.pvf
+channel_info.etc
+!go-server/internal/services/dnfbridge/testdata/channel_info.etc
 .DS_Store
 Thumbs.db
-
-# Python 缓存（prepare/工具运行产生）
 __pycache__/
 *.pyc
-/tools/s5a3-ops/s5a3_config.json
-/tools/s5a3-ops/backups/
+
+# GM is a separate local system; never publish its implementation here.
+/go-server/internal/services/gmtool/
+/go-server/internal/services/dnfbridge/gmtool_service.go
+/go-server/cmd/server/control/gm_environment_regression_test.go
+/go-server/cmd/server/doctor/gm_doctor_preflight_regression_test.go
+/gm-tool/
+/gmtool/
+/go-server/internal/services/dnfbridge/gm_administrative_membership.go

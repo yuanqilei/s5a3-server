@@ -58,6 +58,10 @@ type Service struct {
 	accountEditAdmissions        map[*gameSession]map[string]bool
 	characterEditAdmissions      map[*gameSession]map[uint16]string
 	guildCreateMu                sync.Mutex
+	clientGuildRosterCache       clientGuildRosterCache
+	guildMutationGate            mutationStabilityGate
+	characterDeleteGate          mutationStabilityGate
+	characterRenameGate          mutationStabilityGate
 	activityRankService          *activityrank.Service
 	playerStatsQueries           gamePlayerStatsQueries
 	partyNativeAdmission         partyNativeConnectionAdmission
@@ -91,6 +95,9 @@ type Service struct {
 	options          options
 
 	mu                         sync.Mutex
+	broadcastNoticeMu          sync.Mutex
+	broadcastNoticeEntries     map[string]*broadcastNoticeEntry
+	broadcastNoticeOrder       []string
 	catalog                    *channelcatalog.Catalog
 	channelScript              []byte
 	listeners                  []net.Listener
@@ -125,14 +132,17 @@ type Service struct {
 	pvpDailyCatalog             *dnfpvp.Catalog         // protected by initialEquipmentMu
 	pvpTotalCatalog             *dnfpvp.Catalog         // protected by initialEquipmentMu
 	pvpFatigueRules             *currentPVPFatigueRules // protected by initialEquipmentMu
+	visualConfig                townVisibilityFile
 	tradeMu                     sync.Mutex
 	itemTrades                  map[uint16]*onlineItemTrade
 	expertJobStoreMu            sync.Mutex
 	expertJobStoreOpMu          sync.Mutex
+	expertJobStoreNextID        uint64
 	expertJobStores             map[uint16]*currentExpertJobStore
 	expertJobVisitors           map[*gameSession]uint16
 	raidMu                      sync.Mutex
 	raids                       map[uint32]*runtimeRaidState
+	raidKeyByMember             map[uint16]uint32 // protected by raidMu
 	currentRaidDisconnects      map[uint16]currentRaidDisconnectSeat
 	currentRaidRefreshRevision  uint64 // raidMu; orders snapshots before per-owner enqueue
 	// Protected by raidMu; bounds queued deadline cleanup to one worker per runtime.
@@ -146,6 +156,8 @@ type Service struct {
 	nextRaidSeq               uint32
 	packetLog                 *packetLogger
 	packetLogDisabled         atomic.Bool
+	unhandledOpcodeSeen       sync.Map
+	unhandledOpcodeCount      atomic.Int32
 	partyUDPRelay             *currentPartyUDPRelay
 	// partyUDPRelayRemote 是 remote 档（厂商架构）的控制通道客户端：
 	// 注册到独立进程 a21-relay 换取端口矩阵，本进程不 bind 任何中继 UDP 端口。
@@ -207,6 +219,7 @@ type Service struct {
 	// dungeonRuleSource lets focused tests provide the exact approved PVF texts
 	// they exercise. Production leaves it nil and uses initialEquipmentArchive.
 	dungeonRuleSource         initialEquipmentTextSource
+	raidAdmissionRuleCache    raidAdmissionRuleCache
 	weeklyCatalogMu           sync.Mutex
 	weeklyCatalog             *onlineevent.WeeklyCatalog
 	ordinaryCatalogMu         sync.Mutex
@@ -215,6 +228,9 @@ type Service struct {
 	attendanceMarbleCatalog   *attendanceMarbleCatalog
 	monthlyCatalogMu          sync.Mutex
 	monthlyCatalog            *onlineevent.MonthlyCatalog
+	semesterCatalogCache      archiveCatalogCache[*onlineevent.SemesterCatalog]
+	epicCatalogCache          archiveCatalogCache[*onlineevent.EpicCatalog]
+	returneeGiftCache         returneeGiftRulesCache
 	pvfItemCatalogMu          sync.Mutex
 	pvfItemCatalog            *pvfDungeonDropCatalog
 	pvfItemCatalogLoadErr     error
@@ -336,7 +352,10 @@ type Service struct {
 	// 非 nil 时 `currentQuestFinishResources` 直接返回它的结果，生产恒为 nil（走
 	// runtime PVF）。存在的唯一理由：专家职业那条加载失败分支位于本加载之后，单测
 	// 必须能让本加载"成功"才能走到它（见 quest_finish_failure_reply_test.go）。
-	questFinishResourceLoader func(context.Context) (*progression.Tables, *pvfDungeonDropCatalog, error)
+	questFinishResourceLoader   func(context.Context) (*progression.Tables, *pvfDungeonDropCatalog, error)
+	guildPresenceCoalesceDelay  time.Duration
+	guildMemberListActiveWindow time.Duration
+	guildRosterNowFn            func() time.Time
 }
 
 // ServiceOptions 描述 dnfbridge 对外注入的项目侧依赖。
@@ -405,6 +424,9 @@ func (s *Service) Start(ctx context.Context) error {
 		return err
 	}
 	if err := s.initializeGuildContributionProjection(ctx); err != nil {
+		return err
+	}
+	if err := s.archiveExpiredGuildHistory(ctx); err != nil {
 		return err
 	}
 	catalog, channelScript, err := s.loadChannelAssets()
@@ -601,6 +623,18 @@ func (s *Service) Start(ctx context.Context) error {
 			"value", raw,
 			"fallback", cloneAvatarAppearanceOn)
 	}
+	if s.options.verboseDiagnosticsEnvBad {
+		s.logInfo("dnfbridge verbose diagnostics mode invalid; using default",
+			"env", verboseDiagnosticsEnv,
+			"value", s.options.verboseDiagnosticsEnvRaw,
+			"fallback", "off")
+	}
+	if s.options.partyUDPSocketBufferEnvBad {
+		s.logInfo("dnfbridge party UDP socket buffer invalid; using default",
+			"env", partyUDPSocketBufferBytesEnv,
+			"value", s.options.partyUDPSocketBufferEnvRaw,
+			"fallback", defaultPartyUDPSocketBufferBytes)
+	}
 	s.logInfo("dnfbridge started",
 		"channel_listen", s.options.channelListen,
 		"channel_info", s.options.channelInfoFile,
@@ -651,17 +685,9 @@ func (s *Service) Start(ctx context.Context) error {
 		"party_udp_relay_port_count", s.options.partyUDPRelayPortCount,
 		// 下面这些 probe_*/kick_*/fallback 字段**只对 embedded 档生效**（remote 档下本进程
 		// 不 bind 任何中继 UDP 端口、不转发队友流量，端口全部由 a21-relay 分配）。
-		"party_udp_relay_endpoint_fallback", s.partyUDPRelayEndpointFallbackMode().String(),
-		"party_udp_relay_probe_replay", s.partyUDPRelayProbeReplayMode().String(),
-		"party_udp_relay_probe_listen", s.partyUDPRelayProbeListenMode().String(),
+
 		"party_udp_relay_probe_ports", formatPartyUDPRelayPorts(s.options.partyUDPRelayProbePorts),
-		"party_udp_relay_seed_forward", s.partyUDPRelaySeedForwardMode().String(),
-		"party_udp_relay_observed_endpoint_fanout", s.partyUDPRelayObservedEndpointFanoutMode(),
-		"party_udp_relay_datagram_trace", s.partyUDPRelayDatagramTraceMode(),
-		"party_udp_relay_memo_ttl_seconds", int(s.partyUDPRelayMemoTTL()/time.Second),
-		"party_udp_relay_silent_peer_kick", s.partyUDPRelaySilentPeerKickMode(),
-		"party_udp_relay_kick_min_age_seconds", int(s.partyUDPRelayKickTiming().minAge/time.Second),
-		"party_udp_relay_resend_seconds", int(s.partyUDPRelayKickTiming().window/time.Second),
+
 		"party_peer_self_endpoint", s.partyPeerSelfEndpoint().String(),
 		"party_peer_port_endian", s.partyPeerPortEndian().String(),
 		"party_peer_endpoint_include_self", s.partyPeerEndpointIncludeSelf().String(),
@@ -859,7 +885,9 @@ func (s *Service) Start(ctx context.Context) error {
 		// 透传移动方 op35 上报的值（修复档，观者看到的移动速度与移动方本机一致）；
 		// legacy/0/off/false/no = 逐字节回到恒写 currentTownInitialMovementRate。
 		// 证据与厂商对照见 initial_town_location_notifications.go。
-		"town_peer_motion_state", currentTownPeerMotionStateMode())
+		"town_peer_motion_state", currentTownPeerMotionStateMode(),
+		"verbose_diagnostics", s.verboseDiagnosticsEnabled(),
+		"party_udp_socket_buffer_bytes", s.options.partyUDPSocketBufferBytes)
 	s.startLocalLoginTokens()
 	return nil
 }

@@ -119,6 +119,10 @@ func (s *Service) refreshCurrentGuildText(ctx context.Context, guildID uint32, s
 		s.logGameEvent(source.session, "game-guild-text-refresh-failed", "error", err)
 		return
 	}
+	var shared *guildPresenceReadCache
+	if !notice {
+		shared = &guildPresenceReadCache{}
+	}
 	for _, member := range r.Members(guildID) {
 		id, err := strconv.ParseUint(member.CharacterID, 10, 16)
 		if err != nil || id == 0 {
@@ -128,45 +132,72 @@ func (s *Service) refreshCurrentGuildText(ctx context.Context, guildID uint32, s
 		if !online {
 			continue
 		}
-		if err := s.refreshCurrentGuildTextPeer(ctx, guildID, peer, source, notice); err != nil {
+		if !notice && peer != source && peer.session.events != nil && peer.session.events.loop != nil {
+			if s.isCurrentGuildMemberListActive(peer.session) {
+				s.requestCurrentGuildMembershipRefresh(peer, shared)
+			}
+			continue
+		}
+		if err := s.refreshCurrentGuildTextPeerShared(ctx, guildID, peer, source, notice, shared); err != nil {
 			s.logGameEvent(peer.session, "game-guild-text-refresh-failed", "error", err)
 		}
 	}
 }
 
 func (s *Service) refreshCurrentGuildTextPeer(ctx context.Context, guildID uint32, peer, source boundGameSessionCharacter, notice bool) error {
+	return s.refreshCurrentGuildTextPeerShared(ctx, guildID, peer, source, notice, nil)
+}
+
+func (s *Service) refreshCurrentGuildTextPeerShared(ctx context.Context, guildID uint32, peer, source boundGameSessionCharacter, notice bool, shared *guildPresenceReadCache) error {
 	release, err := s.reserveCurrentGuildParticipants(ctx, []boundGameSessionCharacter{peer})
 	if err != nil {
 		return err
 	}
-	defer release()
 	character, err := s.currentGuildOwnedSelectedIdentity(peer.session)
 	if err != nil {
+		release()
 		return err
 	}
 	_, r, err := s.readCurrentGuildDirectory(ctx)
 	if err != nil {
+		release()
 		return err
 	}
 	g, err := r.OwnedRoster(dnfrepo.GuildOwner{CharacterID: character.CharacterID, AccountID: character.AccountID})
 	if err != nil {
+		release()
 		return err
 	}
 	if g == nil || g.ID != guildID {
+		release()
 		return nil
 	}
 	if notice {
+		defer release()
 		return s.sendCurrentGuildManagementState(peer.session, g)
 	}
-	peer.session.guild.mu.Lock()
-	requested := peer.session.guild.memberListRequested
-	peer.session.guild.mu.Unlock()
-	if requested || peer == source {
-		trigger := "membership"
-		if source.session == nil {
-			trigger = "presence"
+	if peer != source {
+		if !s.isCurrentGuildMemberListActive(peer.session) {
+			release()
+			return nil
 		}
-		return s.handleCurrentGuildMemberListObserved(peer.session, uint16(dnfenum.CmdPacketGuildAllMemberList), trigger)
+		if sessionInDungeon(peer.session) {
+			s.guildRosterCounter(guildRefreshDeferred, 1)
+			release()
+			return nil
+		}
 	}
-	return nil
+	// Release the outer character reservation BEFORE entering roster display:
+	// roster priming sends mode8 frames via sendCurrentGuildMemberProfileFramesDelivered,
+	// which acquires non-reentrant reservations for {viewer=peer, actor}. Re-verify the
+	// exact bound snapshot and guild ID at display/publish time.
+	release()
+	if !s.boundGameSessionCharacterCurrent(peer) {
+		return nil
+	}
+	trigger := "membership"
+	if source.session == nil {
+		trigger = "presence"
+	}
+	return s.handleCurrentGuildMemberListObservedBoundShared(peer, guildID, uint16(dnfenum.CmdPacketGuildAllMemberList), trigger, shared)
 }

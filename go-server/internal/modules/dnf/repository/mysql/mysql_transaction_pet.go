@@ -41,6 +41,7 @@ func (u *mysqlCharacterPetUnitOfWork) WithinCharacterPets(
 	txRouter.writeDBs = []string{writeDatabase}
 	txRouter.lockReads = true
 	txGroup := newMySQLGroupFromRouter(txRouter, false)
+	enableInventoryDeltaTracking(txGroup)
 	txGroup.Pet.(*mysqlPetStore).trackGrowthChanges = true
 	inventory := &characterPetScopedInventoryRepository{characterID: characterID, base: txGroup.Inventory}
 	equipment := &characterPetScopedEquipmentRepository{characterID: characterID, base: txGroup.Equipment}
@@ -105,6 +106,13 @@ func (r *characterPetScopedEquipmentRepository) Load(ctx context.Context, charac
 		return repository.EquipmentRecord{}, false, err
 	}
 	return r.base.Load(ctx, characterID)
+}
+
+func (r *characterPetScopedEquipmentRepository) LoadEquipmentSlot(ctx context.Context, characterID string, slot int) (repository.EquipmentRecord, bool, error) {
+	if err := repository.TransactionKeyError(ctx, r.characterID, characterID); err != nil {
+		return repository.EquipmentRecord{}, false, err
+	}
+	return repository.LoadEquipmentSlot(ctx, r.base, characterID, slot)
 }
 
 func (r *characterPetScopedEquipmentRepository) Save(ctx context.Context, record repository.EquipmentRecord) error {
